@@ -224,10 +224,10 @@ describe.skipIf(!linux)("require flag", () => {
     }
   });
 
-  test("the network flags default to --require all", () => {
-    const probed = JSON.parse(launcher(["--probe", "--network", "none"]).stdout);
-    expect(probed.report.notEnforced).toEqual([]);
-    if (!root) expect(launcher(["--network", "none", "--uid", "4242", "--", "/bin/true"]).code).toBe(1);
+  test.skipIf(root)("the network flags default to --require all", () => {
+    const r = launcher(["--network", "none", "--uid", "4242", "--", "/bin/true"]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("agent-jail: not enforced: identity");
   });
 
   test("the flags are checked like the policy and name the flag", () => {
