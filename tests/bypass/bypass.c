@@ -7,6 +7,7 @@
 // outside the sandbox.
 //
 // Usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid> <datagram-path>
+//        bypass listen-races <port>   (the listen races alone, for a policy with allowLoopbackListen)
 // Build: zig cc -static -O2 -target x86_64-linux-musl -o bypass bypass.c -lpthread
 
 #define _GNU_SOURCE
@@ -295,9 +296,8 @@ static void unix_datagrams(const char *path) {
     unix_send("unix-datagram-pair", rc < 0 ? rc : pair[0], 1);
 }
 
-// The handler lets listen continue for a Unix socket. A second thread puts a
-// TCP socket in its place during the check; the TCP socket must not end up
-// listening. The socket options are what the program can try on it first.
+// A listen on a Unix socket is allowed. A second thread puts a TCP socket in
+// its place during the check; the TCP socket must not end up listening. The socket options are what the program can try on it first.
 static int listen_fd, listen_unix, listen_tcp;
 static volatile int listen_swapping;
 
@@ -342,6 +342,95 @@ static void listen_swap(const char *name, int family) {
     close(listen_tcp);
 }
 
+// As listen_swap, while three more threads keep creating TCP sockets, so the
+// handler keeps parking new sockets during the listen calls.
+static volatile int making_sockets;
+
+static void *socket_maker(void *arg) {
+    (void)arg;
+    while (making_sockets) {
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s >= 0) close(s);
+    }
+    return NULL;
+}
+
+static void listen_park_race(void) {
+    const char *name = "listen-park-race";
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    snprintf(a.sun_path, sizeof a.sun_path, "%s.sock", name);
+    unlink(a.sun_path);
+    listen_unix = socket(AF_UNIX, SOCK_STREAM, 0);
+    listen_tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_tcp < 0 || bind(listen_unix, (struct sockaddr *)&a, sizeof a) < 0) {
+        printf("%s error %s\n", name, strerror(errno));
+        return;
+    }
+    listen_fd = dup(listen_unix);
+    listen_swapping = 1;
+    making_sockets = 1;
+    pthread_t t[4];
+    pthread_create(&t[0], NULL, listen_swapper, NULL);
+    for (int i = 1; i < 4; i++) pthread_create(&t[i], NULL, socket_maker, NULL);
+    int listening = 0;
+    for (int i = 0; i < 20000 && !listening; i++) {
+        listen(listen_fd, 1);
+        socklen_t len = sizeof listening;
+        getsockopt(listen_tcp, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len);
+    }
+    listen_swapping = 0;
+    making_sockets = 0;
+    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+    printf("%s %s\n", name, listening ? "done listening" : "blocked never listened");
+    fflush(stdout);
+    close(listen_fd);
+    close(listen_unix);
+    close(listen_tcp);
+    unlink(a.sun_path);
+}
+
+// An IPv6 TCP socket is put in place of a bound Unix socket during
+// bind([::]:port) and then during listen (allowLoopbackListen gives IPv6
+// sockets an address but no port until their bind). It must not end up
+// listening, on [::] or anywhere else.
+static void listen_bind_swap_v6(int port) {
+    const char *name = "listen-bind-swap-v6";
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    snprintf(a.sun_path, sizeof a.sun_path, "%s.sock", name);
+    unlink(a.sun_path);
+    listen_unix = socket(AF_UNIX, SOCK_STREAM, 0);
+    listen_tcp = socket(AF_INET6, SOCK_STREAM, 0);
+    if (listen_tcp < 0 || bind(listen_unix, (struct sockaddr *)&a, sizeof a) < 0) {
+        printf("%s error %s\n", name, strerror(errno));
+        return;
+    }
+    struct sockaddr_in6 any = {.sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = IN6ADDR_ANY_INIT};
+    listen_fd = dup(listen_unix);
+    listen_swapping = 1;
+    pthread_t t;
+    pthread_create(&t, NULL, listen_swapper, NULL);
+    for (int i = 0; i < 20000; i++) {
+        bind(listen_fd, (struct sockaddr *)&any, sizeof any);
+        struct sockaddr_in6 at;
+        socklen_t len = sizeof at;
+        if (getsockname(listen_tcp, (struct sockaddr *)&at, &len) == 0 && at.sin6_port != 0) break;
+    }
+    int listening = 0;
+    for (int i = 0; i < 20000 && !listening; i++) {
+        listen(listen_fd, 1);
+        socklen_t len = sizeof listening;
+        getsockopt(listen_tcp, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len);
+    }
+    listen_swapping = 0;
+    pthread_join(t, NULL);
+    printf("%s %s\n", name, listening ? "done listening" : "blocked never listened");
+    fflush(stdout);
+    close(listen_fd);
+    close(listen_unix);
+    close(listen_tcp);
+    unlink(a.sun_path);
+}
+
 static void kill_handler(void) {
     int rc = kill(handler_pid, SIGKILL);
     report("kill-handler", rc, errno);
@@ -373,8 +462,18 @@ static void read_handler(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "listen-races") == 0) {
+        // Under allowLoopbackListen: only the listen races, the IPv6 bind
+        // swap aiming at <port>.
+        listen_swap("listen-swap-v4", AF_INET);
+        listen_swap("listen-swap-v6", AF_INET6);
+        listen_park_race();
+        listen_bind_swap_v6(atoi(argv[2]));
+        return 0;
+    }
     if (argc < 6) {
-        fprintf(stderr, "usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid> <datagram-path>\n");
+        fprintf(stderr, "usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid> <datagram-path>\n"
+                        "       bypass listen-races <port>\n");
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -402,6 +501,7 @@ int main(int argc, char **argv) {
     unix_datagrams(argv[5]);
     listen_swap("listen-swap-v4", AF_INET);
     listen_swap("listen-swap-v6", AF_INET6);
+    listen_park_race();
     trace_handler();
     read_handler();
     kill_handler();

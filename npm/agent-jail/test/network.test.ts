@@ -438,6 +438,7 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
       "unix-datagram-pair",
       "listen-swap-v4",
       "listen-swap-v6",
+      "listen-park-race",
       "trace-handler",
       "read-handler-mem",
       "read-handler-vm",
@@ -450,6 +451,14 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
     expect(hits).toEqual([]);
     datagramCanary!.kill();
     expect(await new Response(datagramCanary!.stdout as ReadableStream).text()).toBe("");
+  }, 60_000);
+
+  test("with allowLoopbackListen, a descriptor swapped during bind or listen never listens", async () => {
+    if (mechanism !== "seccomp-handler") return;
+    const port = 20000 + ((process.pid + 7) % 20000);
+    const r = await run(proxyPolicy(ep, { allowLoopbackListen: true }), `${bypassBin} listen-races ${port}`);
+    const names = ["listen-swap-v4", "listen-swap-v6", "listen-park-race", "listen-bind-swap-v6"];
+    for (const name of names) expect(r.stdout).toContain(`${name} blocked never listened\n`);
   }, 60_000);
 });
 

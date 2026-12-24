@@ -6,11 +6,14 @@
 //! decides on that copy, makes the connection itself and installs its socket
 //! over the caller's descriptor (SECCOMP_IOCTL_NOTIF_ADDFD), so a thread that
 //! rewrites the address or swaps the descriptor during the check changes
-//! nothing. bind, listen and sendto may continue, because no socket the tree
-//! creates itself reaches anything: its datagram sockets are Unix seqpacket
-//! sockets, which ignore a destination address, and its TCP sockets are parked
-//! on a loopback port where the kernel refuses to let them listen (`park`), so
-//! a descriptor swapped during a listen gains nothing. Decisions, per call:
+//! nothing. listen never continues either: the handler takes the socket the
+//! descriptor names (pidfd_getfd), decides on that socket and calls listen
+//! on it itself, so a descriptor swapped during the check changes nothing.
+//! bind and sendto may continue, because no socket the tree creates itself
+//! reaches anything: its datagram sockets are Unix seqpacket sockets, which
+//! ignore a destination address, and its TCP sockets are parked on a
+//! loopback port where the kernel also refuses to let them listen (`park`).
+//! Decisions, per call:
 //!
 //!   socket, datagram                    -> a Unix seqpacket socket
 //!   socket, TCP                         -> a parked TCP socket
@@ -31,13 +34,16 @@
 //!     (abstract names included) -> EACCES, recorded as unix
 //!   bind, TCP: with allowLoopbackListen, bind a fresh socket on loopback
 //!     (0.0.0.0 and :: become 127.0.0.1 and ::1) and install it; else EACCES
-//!   listen, TCP: allowed only on a socket bound to loopback
+//!   listen, TCP: allowed only on a socket the handler bound to loopback;
+//!     other sockets: allowed; the handler calls listen itself either way
 //!   sendto with an address: TCP and netlink pass; IPv4, IPv6 and Unix
 //!     destinations are refused and recorded
 //!
 //! The handler runs as the sandbox's uid for file access (euid and fsuid) but
 //! keeps real and saved uid 0 when started as root, so the sandboxed processes
 //! cannot signal it; it is not dumpable, so they cannot read or trace it.
+//! pidfd_getfd checks the real ids, so for that one call the handler takes
+//! the sandbox's real ids and then returns to 0.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -150,10 +156,21 @@ pub const Handler = struct {
     dns_listener_addr: netaddr.Ip = netaddr.Ip.loopback(false, 0),
     /// Holds the loopback port on which the tree's TCP sockets are parked.
     park_holder: i32 = -1,
+    /// The handler's real ids and the effective ids it serves with, when
+    /// they differ (started as root with a uid switch): pidfd_getfd compares
+    /// the real ids with the sandboxed process's, so `takeDescriptor` swaps
+    /// them for that call.
+    real_ids: ?Ids = null,
+    served_ids: Ids = .{ .uid = 0, .gid = 0 },
+
+    const Ids = struct { uid: linux.uid_t, gid: linux.gid_t };
 
     pub fn init(gpa: std.mem.Allocator, listener: i32, cfg: Config) Handler {
         if (cfg.refused_fd) |fd| _ = linux.fcntl(fd, linux.F.SETFL, @as(u32, @bitCast(linux.O{ .NONBLOCK = true })));
         var h: Handler = .{ .gpa = gpa, .listener = listener, .cfg = cfg, .names = dns.Table.init(gpa) };
+        h.served_ids = .{ .uid = linux.geteuid(), .gid = linux.getegid() };
+        if (linux.getuid() != h.served_ids.uid or linux.getgid() != h.served_ids.gid)
+            h.real_ids = .{ .uid = linux.getuid(), .gid = linux.getgid() };
         h.park_holder = bindLoopback(netaddr.Ip.loopback(false, 0));
         setFlag(h.park_holder, linux.SOL.SOCKET, linux.SO.REUSEADDR, false);
         if (cfg.dns_synthetic) {
@@ -478,15 +495,66 @@ pub const Handler = struct {
         }
     }
 
+    /// Decides on the socket itself, taken from the caller, and listens on it
+    /// here: an IPv4/IPv6 socket only when the handler bound it to loopback,
+    /// any other socket always.
     fn onListen(self: *Handler, n: *const SECCOMP.notif) void {
         const fd: i32 = @truncate(@as(i64, @bitCast(n.data.arg0)));
-        var proto_buf: [32]u8 = undefined;
-        const proto = sockProto(n.pid, fd, &proto_buf) orelse return self.fail(n.id, .BADF);
-        if (classify(proto) != .tcp) return self.cont(n.id);
-        if (!self.cfg.allow_listen) return self.fail(n.id, .ACCES);
-        const ino = socketInode(n.pid, fd) orelse return self.fail(n.id, .BADF);
-        if (!self.bound_inodes.contains(ino)) return self.fail(n.id, .ACCES);
-        self.cont(n.id);
+        const backlog: u32 = @truncate(n.data.arg1);
+        const s = self.takeDescriptor(n, fd) orelse return;
+        defer _ = linux.close(s);
+        if (isIpSocket(s)) {
+            if (!self.cfg.allow_listen) return self.fail(n.id, .ACCES);
+            const ino = fdInode(s) orelse return self.fail(n.id, .BADF);
+            if (!self.bound_inodes.contains(ino)) return self.fail(n.id, .ACCES);
+        }
+        const rc = linux.listen(s, backlog);
+        if (linux.errno(rc) != .SUCCESS) return self.fail(n.id, linux.errno(rc));
+        self.reply(n.id, 0);
+    }
+
+    /// The caller's descriptor `fd` as a new descriptor of the handler, the
+    /// same open file (pidfd_getfd), so what the handler decides on and acts
+    /// on is what the descriptor named at that moment. Answers the call and
+    /// returns null on failure.
+    fn takeDescriptor(self: *Handler, n: *const SECCOMP.notif, fd: i32) ?i32 {
+        if (fd < 0) {
+            self.fail(n.id, .BADF);
+            return null;
+        }
+        const pidfd = openPidfd(n.pid);
+        if (pidfd < 0) {
+            self.failWith(n.id, pidfd);
+            return null;
+        }
+        defer _ = linux.close(pidfd);
+        // The pid named the caller if its notification is still pending.
+        var id = n.id;
+        if (linux.errno(linux.ioctl(self.listener, SECCOMP.IOCTL_NOTIF.ID_VALID, @intFromPtr(&id))) != .SUCCESS) return null;
+        const rc = self.getfdAsSandbox(pidfd, fd);
+        if (linux.errno(rc) != .SUCCESS) {
+            self.fail(n.id, linux.errno(rc));
+            return null;
+        }
+        return @intCast(rc);
+    }
+
+    /// pidfd_getfd with the sandbox's ids as the real ids: the call checks
+    /// the real ids against the target's (ptrace access, as the reads of
+    /// /proc/PID/mem check the file-system ids).
+    fn getfdAsSandbox(self: *Handler, pidfd: i32, fd: i32) usize {
+        const real = self.real_ids orelse return linux.pidfd_getfd(pidfd, fd, 0);
+        const keep = std.math.maxInt(u32);
+        var rc = linux.setresgid(self.served_ids.gid, keep, keep);
+        if (linux.errno(rc) == .SUCCESS) {
+            rc = linux.setresuid(self.served_ids.uid, keep, keep);
+            if (linux.errno(rc) == .SUCCESS) rc = linux.pidfd_getfd(pidfd, fd, 0);
+        }
+        // The real ids are also the saved ids, which a process may always
+        // take back.
+        _ = linux.setresuid(real.uid, keep, keep);
+        _ = linux.setresgid(real.gid, keep, keep);
+        return rc;
     }
 
     fn onSendto(self: *Handler, n: *const SECCOMP.notif) void {
@@ -843,12 +911,25 @@ pub fn localIp(s: i32) ?netaddr.Ip {
     };
 }
 
-fn socketInode(tid: u32, fd: i32) ?u64 {
-    var pbuf: [64]u8 = undefined;
-    const path = procPath(&pbuf, "/proc/{d}/fd/{d}", .{ tid, fd }) orelse return null;
-    var stx: linux.Statx = undefined;
-    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &stx)) != .SUCCESS) return null;
-    return stx.ino;
+/// A pidfd for the thread `tid` (PIDFD_THREAD, Linux 6.9+), whose descriptor
+/// table pidfd_getfd then reads; on older kernels one for its process. A
+/// descriptor or a negative errno.
+fn openPidfd(tid: u32) i32 {
+    const PIDFD_THREAD: u32 = @bitCast(linux.O{ .EXCL = true });
+    const rc = linux.pidfd_open(@intCast(tid), PIDFD_THREAD);
+    if (linux.errno(rc) == .SUCCESS) return @intCast(rc);
+    if (linux.errno(rc) != .INVAL) return negative(rc);
+    const tgid = tgidOf(tid) orelse return -@as(i32, @intFromEnum(linux.E.SRCH));
+    const fallback = linux.pidfd_open(@intCast(tgid), 0);
+    return if (linux.errno(fallback) == .SUCCESS) @intCast(fallback) else negative(fallback);
+}
+
+/// True for an IPv4 or IPv6 socket.
+fn isIpSocket(s: i32) bool {
+    var domain: i32 = 0;
+    var len: linux.socklen_t = @sizeOf(i32);
+    if (linux.errno(linux.getsockopt(s, linux.SOL.SOCKET, linux.SO.DOMAIN, std.mem.asBytes(&domain), &len)) != .SUCCESS) return false;
+    return domain == linux.AF.INET or domain == linux.AF.INET6;
 }
 
 fn fdInode(fd: i32) ?u64 {
