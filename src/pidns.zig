@@ -20,6 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const Identity = @import("policy.zig").Identity;
+const userns = @import("userns.zig");
 
 pub const Error = error{
     /// Kernel doesn't support unprivileged user namespaces (EPERM/ENOSYS).
@@ -84,32 +85,11 @@ pub fn probe() bool {
 pub fn enter(identity: ?Identity) Error!void {
     if (builtin.os.tag != .linux) return error.NotSupported;
 
-    const outer_uid = linux.getuid();
-    const outer_gid = linux.getgid();
-
-    const flags: usize = linux.CLONE.NEWUSER | linux.CLONE.NEWNS | linux.CLONE.NEWPID;
-    if (errnoFrom(linux.unshare(flags))) |e| {
-        return switch (e) {
-            .PERM, .NOSYS, .INVAL => error.NotSupported,
-            else => error.Unexpected,
-        };
-    }
-
-    if (outer_uid == 0 and identity != null) {
-        // Root maps 0 and the identity's ids to themselves, so the uid
-        // switch still works inside.
-        const id = identity.?;
-        var ubuf: [64]u8 = undefined;
-        var gbuf: [64]u8 = undefined;
-        const umap = if (id.uid != 0) std.fmt.bufPrint(&ubuf, "0 0 1\n{d} {d} 1\n", .{ id.uid, id.uid }) catch return error.MapFailed else "0 0 1\n";
-        const gmap = if (id.gid != 0) std.fmt.bufPrint(&gbuf, "0 0 1\n{d} {d} 1\n", .{ id.gid, id.gid }) catch return error.MapFailed else "0 0 1\n";
-        try writeIdMap("/proc/self/uid_map", umap);
-        try writeIdMap("/proc/self/gid_map", gmap);
-    } else {
-        try writeIdMap("/proc/self/setgroups", "deny");
-        try writeIdMapNumeric("/proc/self/uid_map", 0, outer_uid, 1);
-        try writeIdMapNumeric("/proc/self/gid_map", 0, outer_gid, 1);
-    }
+    const flags: usize = linux.CLONE.NEWNS | linux.CLONE.NEWPID;
+    userns.enter(flags, identity, true) catch |err| return switch (err) {
+        error.Unshare => error.NotSupported,
+        error.IdMap => error.MapFailed,
+    };
 
     // Make root MS_PRIVATE so the /proc remount stays scoped to this
     // mount namespace. Without this the new procfs can leak back to the
@@ -140,21 +120,6 @@ fn errnoFrom(rc: usize) ?std.c.E {
     const sig: isize = @bitCast(rc);
     if (sig >= 0) return null;
     return @enumFromInt(@as(u16, @intCast(-sig)));
-}
-
-fn writeIdMap(path: [*:0]const u8, contents: []const u8) Error!void {
-    const fd_rc = linux.open(path, .{ .ACCMODE = .WRONLY }, 0);
-    if (errnoFrom(fd_rc) != null) return error.MapFailed;
-    const fd: i32 = @intCast(fd_rc);
-    defer _ = linux.close(fd);
-    const w = linux.write(fd, contents.ptr, contents.len);
-    if (errnoFrom(w) != null) return error.MapFailed;
-}
-
-fn writeIdMapNumeric(path: [*:0]const u8, inner: u32, outer: u32, count: u32) Error!void {
-    var buf: [64]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{d} {d} {d}", .{ inner, outer, count }) catch return error.MapFailed;
-    try writeIdMap(path, s);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────

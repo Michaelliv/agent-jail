@@ -25,6 +25,7 @@ const netaddr = @import("netaddr.zig");
 const dns = @import("dns.zig");
 const proxyv2 = @import("proxyv2.zig");
 const policy = @import("policy.zig");
+const userns = @import("userns.zig");
 const handler = @import("handler.zig");
 
 pub const implemented = true;
@@ -60,28 +61,13 @@ fn probeChild() i32 {
 
 pub const Error = error{ Unshare, IdMap, Loopback, Route, Nftables, Listen, Mount };
 
-/// unshare(user + network [+ mount]) and write the id maps. Without root the
-/// caller's uid and gid map to themselves; as root, 0 and the identity's ids
-/// map to themselves, so the uid switch still works inside.
+/// unshare(user + network [+ mount]) and write the id maps (userns.enter).
 pub fn enterNamespaces(identity: ?policy.Identity, mount: bool) Error!void {
-    const uid = linux.getuid();
-    const gid = linux.getgid();
-    var flags: usize = linux.CLONE.NEWUSER | linux.CLONE.NEWNET;
-    if (mount) flags |= linux.CLONE.NEWNS;
-    if (linux.errno(linux.unshare(flags)) != .SUCCESS) return error.Unshare;
-    var buf: [96]u8 = undefined;
-    if (uid == 0) {
-        const id = identity orelse policy.Identity{ .uid = 0, .gid = 0 };
-        const umap = if (id.uid != 0) std.fmt.bufPrint(&buf, "0 0 1\n{d} {d} 1\n", .{ id.uid, id.uid }) catch unreachable else "0 0 1\n";
-        writeFile("/proc/self/uid_map", umap) catch return error.IdMap;
-        var gbuf: [96]u8 = undefined;
-        const gmap = if (id.gid != 0) std.fmt.bufPrint(&gbuf, "0 0 1\n{d} {d} 1\n", .{ id.gid, id.gid }) catch unreachable else "0 0 1\n";
-        writeFile("/proc/self/gid_map", gmap) catch return error.IdMap;
-    } else {
-        writeFile("/proc/self/setgroups", "deny") catch return error.IdMap;
-        writeFile("/proc/self/uid_map", std.fmt.bufPrint(&buf, "{d} {d} 1", .{ uid, uid }) catch unreachable) catch return error.IdMap;
-        writeFile("/proc/self/gid_map", std.fmt.bufPrint(&buf, "{d} {d} 1", .{ gid, gid }) catch unreachable) catch return error.IdMap;
-    }
+    const flags: usize = linux.CLONE.NEWNET | (if (mount) @as(usize, linux.CLONE.NEWNS) else 0);
+    userns.enter(flags, identity, false) catch |err| return switch (err) {
+        error.Unshare => error.Unshare,
+        error.IdMap => error.IdMap,
+    };
 }
 
 /// ioctl(SIOCSIFFLAGS) on "lo" with IFF_UP.

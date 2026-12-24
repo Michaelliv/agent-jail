@@ -523,11 +523,17 @@ fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const C
     }
 
     if (builtin.os.tag == .linux and extra.hide_files) {
-        if (!extra.in_mount_namespace) mountns.enter(extra.identity) catch |err| {
-            var buf: [128]u8 = undefined;
-            writeStderr(std.fmt.bufPrint(&buf, "agent-jail: mount namespace setup failed ({s})\n", .{@errorName(err)}) catch "agent-jail: mount namespace setup failed\n");
-            c.exit(127);
-        };
+        if (!extra.in_mount_namespace) {
+            // The uid switch comes first here, so the user namespace belongs
+            // to the identity: the seccomp handler, which runs as that
+            // identity, can then read the sandboxed processes' memory.
+            if (args.uid != null) switchIdentity(ids);
+            mountns.enter(null) catch |err| {
+                var buf: [128]u8 = undefined;
+                writeStderr(std.fmt.bufPrint(&buf, "agent-jail: mount namespace setup failed ({s})\n", .{@errorName(err)}) catch "agent-jail: mount namespace setup failed\n");
+                c.exit(127);
+            };
+        }
         mountns.apply(.{
             .read_only = args.ro,
             .read_write = args.rw,
@@ -560,16 +566,21 @@ fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const C
     }
     if (extra.use_vc) appendResOptions("use-vc");
 
-    if (args.uid != null) {
-        _ = c.setgroups(0, null);
-        if (c.setGidAll(ids.gid) != 0) {
-            writeStderr("agent-jail: set gid failed\n");
-            c.exit(127);
-        }
-        if (c.setUidAll(ids.uid) != 0) {
-            writeStderr("agent-jail: set uid failed\n");
-            c.exit(127);
-        }
+    if (args.uid != null) switchIdentity(ids);
+}
+
+/// Drop supplementary groups, then set gid and uid (once uid drops, gid can
+/// no longer be set). Inside a user namespace that already runs as the
+/// identity the calls change nothing.
+fn switchIdentity(ids: Ids) void {
+    _ = c.setgroups(0, null);
+    if (c.setGidAll(ids.gid) != 0) {
+        writeStderr("agent-jail: set gid failed\n");
+        c.exit(127);
+    }
+    if (c.setUidAll(ids.uid) != 0) {
+        writeStderr("agent-jail: set uid failed\n");
+        c.exit(127);
     }
 }
 

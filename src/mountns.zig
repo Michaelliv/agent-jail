@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const policy = @import("policy.zig");
+const userns = @import("userns.zig");
 
 pub const Error = error{ OutOfMemory, PathTooLong, Clone, Tmpfs, Attach, Populate, ReadOnly, PivotRoot, WorkingDirectory };
 
@@ -45,6 +46,8 @@ pub fn probe() bool {
     if (fork_rc < 0) return false;
     if (fork_rc == 0) {
         enter(null) catch linux.exit_group(1);
+        // The working directory may lie outside the probe's root.
+        _ = linux.chdir("/");
         apply(.{ .read_only = &.{"/proc"} }, null) catch linux.exit_group(2);
         if (fileType(linux.AT.FDCWD, "/proc/self/status", false) == null) linux.exit_group(3);
         if (fileType(linux.AT.FDCWD, "/usr", true) != null) linux.exit_group(4);
@@ -60,35 +63,11 @@ pub fn probe() bool {
     return status == 0;
 }
 
-/// unshare(user + mount), write the id maps and make every mount private.
-/// Without root the caller's uid and gid map to themselves; as root, 0 and
-/// the identity's ids map to themselves, so the uid switch still works.
+/// Enter new user and mount namespaces (userns.enter) and make every mount
+/// private.
 pub fn enter(identity: ?policy.Identity) error{ Unshare, IdMap, Private }!void {
-    const uid = linux.getuid();
-    const gid = linux.getgid();
-    if (!ok(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS))) return error.Unshare;
-    var ubuf: [64]u8 = undefined;
-    var gbuf: [64]u8 = undefined;
-    if (uid == 0) {
-        const id = identity orelse policy.Identity{ .uid = 0, .gid = 0 };
-        const umap = if (id.uid != 0) std.fmt.bufPrint(&ubuf, "0 0 1\n{d} {d} 1\n", .{ id.uid, id.uid }) catch unreachable else "0 0 1\n";
-        const gmap = if (id.gid != 0) std.fmt.bufPrint(&gbuf, "0 0 1\n{d} {d} 1\n", .{ id.gid, id.gid }) catch unreachable else "0 0 1\n";
-        writeFile("/proc/self/uid_map", umap) catch return error.IdMap;
-        writeFile("/proc/self/gid_map", gmap) catch return error.IdMap;
-    } else {
-        writeFile("/proc/self/setgroups", "deny") catch return error.IdMap;
-        writeFile("/proc/self/uid_map", std.fmt.bufPrint(&ubuf, "{d} {d} 1", .{ uid, uid }) catch unreachable) catch return error.IdMap;
-        writeFile("/proc/self/gid_map", std.fmt.bufPrint(&gbuf, "{d} {d} 1", .{ gid, gid }) catch unreachable) catch return error.IdMap;
-    }
+    try userns.enter(linux.CLONE.NEWNS, identity, false);
     if (!ok(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0))) return error.Private;
-}
-
-fn writeFile(path: [*:0]const u8, contents: []const u8) error{Write}!void {
-    const fd_rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-    if (!ok(fd_rc)) return error.Write;
-    const fd: i32 = @intCast(fd_rc);
-    defer _ = linux.close(fd);
-    if (!ok(linux.write(fd, contents.ptr, contents.len))) return error.Write;
 }
 
 const Kind = enum(u8) { read_only, read_write, socket, list_only, hidden };
