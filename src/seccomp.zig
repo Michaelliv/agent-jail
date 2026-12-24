@@ -21,7 +21,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const SECCOMP = linux.SECCOMP;
 
-pub const implemented = false;
+pub const implemented = true;
 
 // ── classic BPF ─────────────────────────────────────────────────────
 

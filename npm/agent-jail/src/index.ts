@@ -19,7 +19,7 @@
  * jailed.onRefused((r) => console.log("refused", r.address, r.port));
  */
 import { type ChildProcess, spawn as spawnChild, type SpawnOptions as NodeSpawnOptions, type StdioOptions } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -140,24 +140,28 @@ const PLATFORM_PACKAGES: Record<string, string> = {
 
 /**
  * Absolute path of the launcher binary, looked up in this order: `AGENT_JAIL_BIN`; the platform package that npm
- * installed (`agent-jail-<os>-<arch>`); the repository build (`zig-out/bin/agent-jail`) when the package is used
- * from a git checkout. Throws when none exists.
+ * installed (`agent-jail-<os>-<arch>`) when its version equals this package's (so a stale copy, for example in Bun's
+ * global cache, is never used); the repository build (`zig-out/bin/agent-jail`) when the package is used from a git
+ * checkout. Throws when none exists.
  */
 export function binaryPath(): string {
   const fromEnv = process.env.AGENT_JAIL_BIN;
   if (fromEnv) return fromEnv;
+  const here = dirname(fileURLToPath(import.meta.url));
   const pkg = PLATFORM_PACKAGES[`${process.platform}-${process.arch}`];
   if (pkg) {
     try {
-      return createRequire(import.meta.url).resolve(`${pkg}/bin/agent-jail`);
+      const require = createRequire(import.meta.url);
+      const own = JSON.parse(readFileSync(join(here, "../package.json"), "utf8")) as { version: string };
+      const platformManifest = require.resolve(`${pkg}/package.json`);
+      const theirs = JSON.parse(readFileSync(platformManifest, "utf8")) as { version: string };
+      if (theirs.version === own.version) return join(dirname(platformManifest), "bin/agent-jail");
     } catch {
       // Not installed: fall through to the repository build.
     }
   }
-  const here = dirname(fileURLToPath(import.meta.url));
-  for (const candidate of [join(here, "../../../zig-out/bin/agent-jail")]) {
-    if (existsSync(candidate)) return candidate;
-  }
+  const repoBuild = join(here, "../../../zig-out/bin/agent-jail");
+  if (existsSync(repoBuild)) return repoBuild;
   throw new Error(
     `agent-jail: no launcher binary for ${process.platform}-${process.arch}: set AGENT_JAIL_BIN, install agent-jail ` +
       "with its optional dependencies, or run `zig build` in the agent-jail repository",

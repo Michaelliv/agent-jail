@@ -24,6 +24,9 @@ const landlock = @import("landlock.zig");
 const pidns = @import("pidns.zig");
 const darwin = @import("darwin.zig");
 const probe = @import("probe.zig");
+const seccomp = @import("seccomp.zig");
+const handler = @import("handler.zig");
+const policy = @import("policy.zig");
 
 pub const Ids = struct {
     uid: u32,
@@ -197,7 +200,34 @@ pub fn pickPlan(args: Args.Parsed) Plan {
 /// Not safe to call from multiple threads: signal forwarding uses a
 /// process-global slot.
 pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: Plan, report: probe.Report) Error!u8 {
-    _ = report;
+    var extra: ChildExtra = .{};
+    var ports_buf: [1]u16 = undefined;
+    const use_handler = builtin.os.tag == .linux and report.network == .@"seccomp-handler";
+    var ctl: [2]i32 = .{ -1, -1 };
+    if (builtin.os.tag == .linux and args.network.limited()) {
+        // Landlock as a second layer: TCP connect only to the endpoint's
+        // port, no TCP bind (the handler binds), and the abstract-socket and
+        // signal scopes, so the sandbox cannot signal the handler.
+        extra.scoped = landlock.SCOPE.ABSTRACT_UNIX_SOCKET | landlock.SCOPE.SIGNAL;
+        if (report.landlock_port_rule) {
+            const e: ?policy.Endpoints = if (args.network == .endpoints) args.network.endpoints else null;
+            if (e != null and e.?.endpoint == .tcp) {
+                ports_buf[0] = e.?.endpoint.tcp.port;
+                extra.connect_ports = ports_buf[0..1];
+            } else {
+                extra.connect_ports = ports_buf[0..0];
+            }
+        }
+        if (use_handler) {
+            if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET | std.os.linux.SOCK.CLOEXEC, 0, &ctl)) != .SUCCESS)
+                return error.Unexpected;
+            extra.ctl = ctl[1];
+            extra.use_vc = args.network == .endpoints and args.network.endpoints.dns == .synthetic;
+            // Orphans of the tree reparent to the handler, which stays their
+            // ancestor (Yama's ptrace scope) and reaps them.
+            _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
+        }
+    }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -230,9 +260,9 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     if (pid == 0) {
         // ── outer child ────────────────────────────────────────────
         if (plan.pid_isolation) {
-            runIntermediate(args, ids, cwdz, argvz);
+            runIntermediate(args, ids, cwdz, argvz, &extra);
         } else {
-            childSetup(args, ids, cwdz);
+            childSetup(args, ids, cwdz, &extra);
             _ = c.execvp(argvz[0].?, argvz.ptr);
             writeStderr("agent-jail: exec failed\n");
             c.exit(127);
@@ -242,6 +272,21 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     // ── parent ────────────────────────────────────────────────────
     signal_forward.install(pid);
     defer signal_forward.uninstall();
+
+    if (use_handler) {
+        _ = std.os.linux.close(ctl[1]);
+        const listener = recvFd(ctl[0]);
+        _ = std.os.linux.close(ctl[0]);
+        if (listener >= 0) {
+            becomeHandlerIdentity(args, ids);
+            var h = handler.Handler.init(gpa, listener, handler.Config.fromNetwork(args.network, args.refused_fd, probeAddfdSend()));
+            defer h.deinit();
+            const status: c_int = @bitCast(h.run(pid));
+            if (wifexited(status)) return @intCast(wexitstatus(status));
+            if (wifsignaled(status)) return 128 + @as(u8, @intCast(wtermsig(status) & 0x7f));
+            return 1;
+        }
+    }
 
     var status: c_int = 0;
     while (true) {
@@ -296,6 +341,7 @@ fn runIntermediate(
     ids: Ids,
     cwdz: ?[*:0]const u8,
     argvz: []?[*:0]const u8,
+    extra: *const ChildExtra,
 ) noreturn {
     pidns.enter() catch |err| {
         var msg_buf: [160]u8 = undefined;
@@ -316,7 +362,7 @@ fn runIntermediate(
 
     if (inner == 0) {
         // ── grandchild ── PID 1 in the new namespace ──────────────
-        childSetup(args, ids, cwdz);
+        childSetup(args, ids, cwdz, extra);
         _ = c.execvp(argvz[0].?, argvz.ptr);
         writeStderr("agent-jail: exec failed\n");
         c.exit(127);
@@ -353,7 +399,22 @@ fn runIntermediate(
 /// 3. Close every FD >= 3 so nothing leaks from parent into the sandbox.
 /// 4. setgroups(0) — drop supplementary groups (root only; ignored otherwise).
 /// 5. setresgid → setresuid (in that order; once uid drops we can't set gid).
-fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8) void {
+/// Network setup the child applies between the file rules and the uid switch.
+const ChildExtra = struct {
+    /// Socket on which the child sends its seccomp listener to the handler;
+    /// -1 when the seccomp layer is not used.
+    ctl: i32 = -1,
+    /// Landlock TCP port rule (see landlock.Policy.connect_ports).
+    connect_ports: ?[]const u16 = null,
+    /// Landlock scopes (see landlock.SCOPE).
+    scoped: u64 = 0,
+    /// Append "use-vc" to RES_OPTIONS so glibc's resolver asks over TCP: the
+    /// handler answers on a stream socket, while glibc drops UDP answers whose
+    /// source is not the configured name server.
+    use_vc: bool = false,
+};
+
+fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const ChildExtra) void {
     if (cwdz) |p| {
         if (c.chdir(p) != 0) {
             writeStderr("agent-jail: chdir failed\n");
@@ -362,12 +423,35 @@ fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8) void {
     }
 
     _ = c.setpgid(0, 0);
-    closeFdsAboveStdio();
+    var ctl = extra.ctl;
+    if (ctl >= 0) {
+        if (ctl != 3) {
+            _ = c.dup2(ctl, 3);
+            ctl = 3;
+        }
+        closeFdsFrom(4);
+    } else {
+        closeFdsFrom(3);
+    }
 
     // Landlock must be applied before the uid switch: landlock_restrict_self
     // needs either CAP_SYS_ADMIN or PR_SET_NO_NEW_PRIVS, and effective caps
     // drop on setuid.
-    if (builtin.os.tag == .linux) applyLandlockIfRequested(args);
+    if (builtin.os.tag == .linux) applyLandlockIfRequested(args, extra);
+
+    if (builtin.os.tag == .linux and ctl >= 0) {
+        const listener = seccomp.installWithListener() catch {
+            writeStderr("agent-jail: seccomp filter failed\n");
+            c.exit(127);
+        };
+        if (!sendFd(ctl, listener)) {
+            writeStderr("agent-jail: cannot hand the seccomp listener to the handler\n");
+            c.exit(127);
+        }
+        _ = c.close(listener);
+        _ = c.close(ctl);
+    }
+    if (extra.use_vc) appendResOptions("use-vc");
 
     if (args.uid != null) {
         _ = c.setgroups(0, null);
@@ -385,9 +469,10 @@ fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8) void {
 /// Apply Landlock if --rw / --ro / --list were given and the host
 /// supports it. Silent skip otherwise; the parent decided via
 /// pickBackend whether that was acceptable.
-fn applyLandlockIfRequested(args: Args.Parsed) void {
+fn applyLandlockIfRequested(args: Args.Parsed, extra: *const ChildExtra) void {
     if (builtin.os.tag != .linux) return;
-    if (args.rw.len == 0 and args.ro.len == 0 and args.list.len == 0) return;
+    const file_rules = args.rw.len > 0 or args.ro.len > 0 or args.list.len > 0;
+    if (!file_rules and extra.connect_ports == null and extra.scoped == 0) return;
     if (!landlock.isAvailable()) return;
 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -399,6 +484,8 @@ fn applyLandlockIfRequested(args: Args.Parsed) void {
         .rw = args.rw,
         .ro = ro_existing,
         .list = list_existing,
+        .connect_ports = extra.connect_ports,
+        .scoped = extra.scoped,
     }) catch |err| {
         // Fatal: the caller asked for isolation we can't deliver.
         var msg_buf: [128]u8 = undefined;
@@ -408,14 +495,14 @@ fn applyLandlockIfRequested(args: Args.Parsed) void {
     };
 }
 
-/// Close every FD >= 3. Prefers close_range(2) on Linux 5.9+, falls back
-/// to a close(2) loop up to RLIMIT_NOFILE.
-fn closeFdsAboveStdio() void {
+/// Close every FD >= `first`. Prefers close_range(2) on Linux 5.9+, falls
+/// back to a close(2) loop up to RLIMIT_NOFILE.
+fn closeFdsFrom(first: c_int) void {
     if (builtin.os.tag == .linux) {
         const SYS_close_range: usize = 436;
         const rc = std.os.linux.syscall3(
             @enumFromInt(SYS_close_range),
-            3,
+            @intCast(first),
             std.math.maxInt(c_uint),
             0,
         );
@@ -425,10 +512,76 @@ fn closeFdsAboveStdio() void {
     var rl: c.Rlimit = .{ .rlim_cur = 4096, .rlim_max = 4096 };
     _ = c.getrlimit(c.RLIMIT_NOFILE, &rl);
     const limit: c_int = @intCast(@min(rl.rlim_cur, 65536));
-    var fd: c_int = 3;
+    var fd: c_int = first;
     while (fd < limit) : (fd += 1) {
         _ = c.close(fd);
     }
+}
+
+// ── seccomp handler plumbing ────────────────────────────────────────
+
+/// Send descriptor `fd` over the Unix socket `sock` (SCM_RIGHTS).
+fn sendFd(sock: i32, fd: i32) bool {
+    if (builtin.os.tag != .linux) return false;
+    const linux = std.os.linux;
+    var byte = [_]u8{0};
+    var iov = [_]std.posix.iovec_const{.{ .base = &byte, .len = 1 }};
+    var cbuf: [24]u8 align(8) = .{0} ** 24;
+    std.mem.writeInt(usize, cbuf[0..8], 20, .little); // cmsg_len = CMSG_LEN(4)
+    std.mem.writeInt(i32, cbuf[8..12], linux.SOL.SOCKET, .little);
+    std.mem.writeInt(i32, cbuf[12..16], 1, .little); // SCM_RIGHTS
+    std.mem.writeInt(i32, cbuf[16..20], fd, .little);
+    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
+    return linux.errno(linux.sendmsg(sock, &msg, 0)) == .SUCCESS;
+}
+
+/// Receive one descriptor sent with `sendFd`; -1 when the peer closed first.
+fn recvFd(sock: i32) i32 {
+    if (builtin.os.tag != .linux) return -1;
+    const linux = std.os.linux;
+    var byte = [_]u8{0};
+    var iov = [_]std.posix.iovec{.{ .base = &byte, .len = 1 }};
+    var cbuf: [24]u8 align(8) = .{0} ** 24;
+    var msg: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
+    while (true) {
+        const rc = linux.recvmsg(sock, &msg, linux.MSG.CMSG_CLOEXEC);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return -1;
+        break;
+    }
+    if (msg.controllen < 20) return -1;
+    if (std.mem.readInt(i32, cbuf[12..16], .little) != 1) return -1;
+    return std.mem.readInt(i32, cbuf[16..20], .little);
+}
+
+/// The handler reads the sandboxed processes' memory through /proc, which
+/// needs their uid and gid as its file-system ids. When started as root it
+/// keeps real and saved ids 0, so those processes cannot signal it, and it
+/// marks itself not dumpable, so they cannot read or trace it.
+fn becomeHandlerIdentity(args: Args.Parsed, ids: Ids) void {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    if (args.uid != null) {
+        _ = linux.setresgid(0, ids.gid, 0);
+        _ = linux.setresuid(0, ids.uid, 0);
+    }
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+}
+
+fn probeAddfdSend() bool {
+    return seccomp.probe().addfd_send;
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+fn appendResOptions(option: []const u8) void {
+    var buf: [512]u8 = undefined;
+    const current: []const u8 = if (std.c.getenv("RES_OPTIONS")) |v| std.mem.span(v) else "";
+    const z = (if (current.len > 0)
+        std.fmt.bufPrintZ(&buf, "{s} {s}", .{ current, option })
+    else
+        std.fmt.bufPrintZ(&buf, "{s}", .{option})) catch return;
+    _ = setenv("RES_OPTIONS", z.ptr, 1);
 }
 
 fn writeStderr(s: []const u8) void {
@@ -650,6 +803,7 @@ const c = struct {
 
     // FDs + I/O.
     extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn dup2(old: c_int, new: c_int) c_int;
     extern "c" fn write(fd: c_int, buf: [*]const u8, len: usize) isize;
 
     // Resource limits.
