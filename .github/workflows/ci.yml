@@ -61,9 +61,9 @@ jobs:
         with:
           bun-version: 1.4.2
 
-      - name: TypeScript API and reference endpoint tests
+      - name: TypeScript API and reference proxy tests
         working-directory: npm/agent-jail
-        run: bun test test/api.test.ts test/endpoint.test.ts
+        run: bun test test/api.test.ts test/proxy.test.ts
 
       - name: security.sh (root) — Linux only
         if: matrix.os == 'ubuntu-latest'
