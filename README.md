@@ -202,7 +202,8 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   read-only tmpfs) holding only the policy's paths, read-only paths as
   read-only mounts, list-only paths as empty directories that list only
   the granted entries below them, and hidden paths inside a granted tree
-  covered by an empty read-only directory or file. Every other path does
+  covered by an empty read-only file or a read-only directory that holds
+  only the grants inside the hidden path. Every other path does
   not exist for the sandbox, so the policy names what the command needs:
   the dynamic loader's directories (`/lib`, `/lib64`, also where they are
   links into `/usr`), `/proc`, `/dev/null`; without the loader's

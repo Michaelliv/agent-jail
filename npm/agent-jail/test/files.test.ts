@@ -21,17 +21,17 @@ let outside: string;
 let hidden: string;
 let mechanism: string;
 
-function policy(): JailPolicy {
+function policy(extraReadWrite: string[] = []): JailPolicy {
   return {
-    files: { readOnly: [...system, readOnlyDir], readWrite: [work, "/dev/null"], listOnly: ["/"], hidden: [hidden] },
+    files: { readOnly: [...system, readOnlyDir], readWrite: [work, "/dev/null", ...extraReadWrite], listOnly: ["/"], hidden: [hidden] },
     network: { mode: "open" },
     identity,
     require: "best-effort",
   };
 }
 
-async function run(script: string, cwd = work): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const j = await spawn("/bin/sh", ["-c", script], policy(), { cwd, env: { ...process.env, HOME: work }, stdio: ["ignore", "pipe", "pipe"] });
+async function run(script: string, cwd = work, p = policy()): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const j = await spawn("/bin/sh", ["-c", script], p, { cwd, env: { ...process.env, HOME: work }, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   j.process.stdout?.on("data", (b) => (stdout += b));
@@ -50,6 +50,8 @@ beforeAll(async () => {
   hidden = join(work, "hidden");
   mkdirSync(hidden);
   writeFileSync(join(hidden, "secret"), "hidden secret\n");
+  mkdirSync(join(hidden, "granted"));
+  writeFileSync(join(hidden, "granted", "file"), "granted inside hidden\n");
   symlinkSync(join(outside, "secret"), join(work, "link"));
   if (root && identity) {
     execFileSync("chown", [`${identity.uid}:${identity.gid}`, work]);
@@ -108,6 +110,14 @@ describe.skipIf(!linux)("files", () => {
     const top = r.stdout.split("\n")[4].trim().split(" ");
     const allowed = new Set([...system, readOnlyDir, work].map((p) => p.split("/")[1]));
     for (const name of top) expect(allowed.has(name)).toBe(true);
+  });
+
+  test("a grant inside a hidden path inside a grant is reachable under the mount namespace, the rest stays hidden", async () => {
+    if (mechanism !== "mount-namespace") return;
+    const granted = join(hidden, "granted");
+    const r = await run(`cat ${granted}/file && echo y > ${granted}/new && cat ${granted}/new; cat ${hidden}/secret 2>/dev/null; ls ${hidden}`, work, policy([granted]));
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe("granted inside hidden\ny\ngranted\n");
   });
 
   test("files of processes outside the sandbox stay closed through /proc", async () => {

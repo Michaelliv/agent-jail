@@ -13,8 +13,10 @@
 //!      on merged-/usr systems) is recreated as the same link;
 //!   3. list-only paths become empty directories of the new root, so listing
 //!      them shows only the granted entries below;
-//!   4. hidden paths inside a granted tree get an empty read-only directory
-//!      or file mounted over them;
+//!   4. hidden paths inside a granted tree get a read-only directory or an
+//!      empty file mounted over them; the directory holds only the mount
+//!      points of the grants inside the hidden path, which are then mounted
+//!      there as in step 2;
 //!   5. the new root is made read-only and pivot_root makes it `/`; the old
 //!      root is detached, and the working directory is entered again inside
 //!      the new root.
@@ -217,9 +219,12 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
                 if (!covered) continue;
                 const ty = fileType(root, rel, true) orelse continue;
                 if (ty == linux.S.IFLNK) continue;
+                if (ty == linux.S.IFDIR) {
+                    try coverHiddenDirectory(arena, entries.items, e.path, root, rel);
+                    continue;
+                }
                 if (empties < 0) empties = try newEmpties();
-                const is_dir = ty == linux.S.IFDIR;
-                const src: [*:0]const u8 = if (is_dir) "dir" else "file";
+                const src: [*:0]const u8 = "file";
                 const rc = linux.syscall3(.open_tree, @intCast(empties), @intFromPtr(src), OPEN_TREE_CLONE | o_cloexec);
                 if (!ok(rc)) return error.Populate;
                 const cover: i32 = @intCast(rc);
@@ -271,6 +276,44 @@ fn hideInPlace(arena: std.mem.Allocator, entries: []const Entry) Error!void {
         if (!ok(linux.move_mount(cover, "", linux.AT.FDCWD, z, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
             return error.Populate;
     }
+}
+
+/// Mount a read-only tmpfs over the hidden directory `hidden` (at `rel` below
+/// `root`). It holds only the mount points of the grants inside `hidden`
+/// (and their parent directories), so those grants can be mounted on it
+/// afterwards; every other entry of `hidden` is gone. A grant inside another
+/// grant inside `hidden` is mounted on that grant's clone and needs no
+/// mount point here.
+fn coverHiddenDirectory(arena: std.mem.Allocator, entries: []const Entry, hidden: []const u8, root: i32, rel: [:0]const u8) Error!void {
+    const cover = try newTmpfs("0555");
+    defer _ = linux.close(cover);
+    for (entries) |e| {
+        const needs_place = e.kind == .list_only or isMountedGrant(e) or e.link != null;
+        if (!needs_place or !isBelow(e.path, hidden)) continue;
+        const inside_grant = for (entries) |m| {
+            if (isMountedGrant(m) and isBelow(m.path, hidden) and isBelow(e.path, m.path)) break true;
+        } else false;
+        if (inside_grant) continue;
+        const inner = try arena.dupeZ(u8, e.path[hidden.len + 1 ..]);
+        try mkdirParents(cover, inner);
+        if (e.link) |target| {
+            const tz = try arena.dupeZ(u8, target);
+            if (!ok(linux.symlinkat(tz, cover, inner))) return error.Populate;
+        } else try makeMountPoint(cover, inner, e.kind == .list_only or e.is_dir);
+    }
+    try setAttr(cover, MOUNT_ATTR_RDONLY, false);
+    if (!ok(linux.move_mount(cover, "", root, rel, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
+        return error.Populate;
+}
+
+/// A read-only, read-write or socket path with a clone to mount.
+fn isMountedGrant(e: Entry) bool {
+    return (e.kind == .read_only or e.kind == .read_write or e.kind == .socket) and e.clone >= 0;
+}
+
+/// True when `path` lies strictly below the directory `dir`.
+fn isBelow(path: []const u8, dir: []const u8) bool {
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
 }
 
 /// A detached tmpfs with an empty directory "dir" (mode 0555) and an empty
@@ -373,4 +416,59 @@ test "normalize drops trailing slashes" {
 test "a child gets a root with only the granted paths" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     try std.testing.expect(probe());
+}
+
+test "grants inside hidden directories stay reachable, the rest of the hidden directories does not" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var top_buf: [64]u8 = undefined;
+    const top = try std.fmt.bufPrint(&top_buf, "/tmp/agent-jail-mountns-{d}", .{linux.getpid()});
+    // Directories end in "/", files do not.
+    const layout = [_][]const u8{ "/", "/d/", "/d/w/", "/d/w/f", "/d/secret", "/d/x/", "/d/x/y/", "/d/x/y/g" };
+    var paths: [layout.len][96:0]u8 = undefined;
+    var made: usize = 0;
+    defer while (made > 0) {
+        made -= 1;
+        if (!ok(linux.unlink(&paths[made]))) _ = linux.rmdir(&paths[made]);
+    };
+    for (layout, 0..) |p, i| {
+        const is_dir = p[p.len - 1] == '/';
+        _ = try std.fmt.bufPrintZ(&paths[i], "{s}{s}", .{ top, if (is_dir) p[0 .. p.len - 1] else p });
+        if (is_dir) {
+            try std.testing.expect(ok(linux.mkdir(&paths[i], 0o755)));
+        } else {
+            const fd = linux.open(&paths[i], .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o644);
+            try std.testing.expect(ok(fd));
+            _ = linux.close(@intCast(fd));
+        }
+        made += 1;
+    }
+    const path = struct {
+        fn at(all: *const [layout.len][96:0]u8, i: usize) []const u8 {
+            return std.mem.sliceTo(&all[i], 0);
+        }
+    }.at;
+
+    const fork_rc: isize = @bitCast(linux.fork());
+    try std.testing.expect(fork_rc >= 0);
+    if (fork_rc == 0) {
+        enter(null) catch linux.exit_group(1);
+        _ = linux.chdir("/");
+        // --rw T --hide T/d --rw T/d/w --hide T/d/x --ro T/d/x/y
+        apply(.{
+            .read_write = &.{ path(&paths, 0), path(&paths, 2) },
+            .read_only = &.{path(&paths, 6)},
+            .hidden = &.{ path(&paths, 1), path(&paths, 5) },
+        }, null) catch linux.exit_group(2);
+        if (fileType(linux.AT.FDCWD, &paths[4], true) != null) linux.exit_group(3);
+        const w = linux.open(&paths[3], .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+        if (!ok(w)) linux.exit_group(4);
+        if (fileType(linux.AT.FDCWD, &paths[7], true) == null) linux.exit_group(5);
+        if (ok(linux.open(&paths[7], .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0))) linux.exit_group(6);
+        linux.exit_group(0);
+    }
+    var status: u32 = 0;
+    while (linux.errno(linux.waitpid(@intCast(fork_rc), &status, 0)) == .INTR) {}
+    // Exit 2: apply failed; 3: the hidden file is visible; 4: the nested read-write grant is not writable;
+    // 5: the read-only grant inside the nested hidden directory is missing; 6: it is writable.
+    try std.testing.expectEqual(@as(u32, 0), status);
 }
