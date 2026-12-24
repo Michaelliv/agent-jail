@@ -331,6 +331,17 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     return 1;
 }
 
+fn seatbeltNetwork(n: policy.Network) ?darwin.Network {
+    return switch (n) {
+        .open => null,
+        .none => .{},
+        .endpoints => |e| .{
+            .endpoint_port = if (e.endpoint == .tcp) e.endpoint.tcp.port else null,
+            .allow_listen = e.allow_loopback_listen,
+        },
+    };
+}
+
 fn buildSandboxExecArgv(arena: std.mem.Allocator, args: Args.Parsed) Error![]const []const u8 {
     const profile = darwin.renderProfile(arena, .{
         .rw = args.rw,
@@ -338,6 +349,7 @@ fn buildSandboxExecArgv(arena: std.mem.Allocator, args: Args.Parsed) Error![]con
         .hide = args.hide,
         .list = args.list,
         .unix_sockets = args.unix_sockets,
+        .network = seatbeltNetwork(args.network),
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PathTooLong => return error.PathTooLong,

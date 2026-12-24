@@ -60,6 +60,27 @@ pub const Policy = struct {
     /// without a rule — so we render nothing.
     list: []const []const u8 = &.{},
     unix_sockets: []const []const u8 = &.{},
+    /// Network rules; null leaves the network open.
+    network: ?Network = null,
+};
+
+/// The limited network (policy `none` or `endpoints`), rendered as:
+///   (deny network*)                          every socket operation
+///   (allow network-outbound (remote tcp "localhost:PORT"))     the endpoint
+///   (allow network-outbound (remote unix-socket (literal P)))  each socket in
+///                                            `unix_sockets` (endpoint included)
+///   (allow network-bind network-inbound (local ip "localhost:*")) and
+///   (allow network-outbound (remote ip "localhost:*"))  with `allow_listen`:
+///                                            Seatbelt cannot tell the sandbox's
+///                                            own listeners from other loopback
+///                                            services, so every loopback port
+///                                            becomes reachable
+///   (deny mach-lookup (global-name "com.apple.dnssd.service"))  name lookups
+///   (allow mach-lookup (global-name "com.apple.trustd.agent"))  certificate
+///                                            checks of Go programs
+pub const Network = struct {
+    endpoint_port: ?u16 = null,
+    allow_listen: bool = false,
 };
 
 /// Render the policy as a Sandbox profile string. The caller owns the
@@ -80,20 +101,36 @@ pub fn renderProfile(arena: std.mem.Allocator, policy: Policy) Error![]const u8 
     for (policy.ro) |p| try writeRule(arena, &buf, "allow", "file-read*", p);
     // `--list` is a no-op on macOS (see header comment).
 
-    if (policy.unix_sockets.len > 0) {
+    if (policy.network) |net| {
+        try buf.appendSlice(arena, "(deny network*)\n");
+        if (net.endpoint_port) |port| try buf.print(arena, "(allow network-outbound (remote tcp \"localhost:{d}\"))\n", .{port});
+        if (net.allow_listen) {
+            try buf.appendSlice(arena, "(allow network-bind network-inbound (local ip \"localhost:*\"))\n");
+            try buf.appendSlice(arena, "(allow network-outbound (remote ip \"localhost:*\"))\n");
+        }
+        try buf.appendSlice(arena, "(deny mach-lookup (global-name \"com.apple.dnssd.service\"))\n");
+        try buf.appendSlice(arena, "(allow mach-lookup (global-name \"com.apple.trustd.agent\"))\n");
+        try writeUnixSockets(arena, &buf, policy.unix_sockets);
+    } else if (policy.unix_sockets.len > 0) {
         try buf.appendSlice(arena, "(deny network-outbound (remote unix-socket))\n");
-        for (policy.unix_sockets) |p| {
+        try writeUnixSockets(arena, &buf, policy.unix_sockets);
+    }
+
+    return buf.toOwnedSlice(arena);
+}
+
+fn writeUnixSockets(arena: std.mem.Allocator, buf: *std.ArrayList(u8), paths: []const []const u8) Error!void {
+    {
+        for (paths) |p| {
             var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
             // Never silently drop a requested socket grant. The endpoint must
             // exist before spawning so symlinks resolve to the kernel's path.
             const resolved = realpath(p, &resolved_buf) catch return error.InvalidSocketPath;
             try buf.appendSlice(arena, "(allow network-outbound (remote unix-socket (literal ");
-            try writeQuoted(arena, &buf, resolved);
+            try writeQuoted(arena, buf, resolved);
             try buf.appendSlice(arena, ")))\n");
         }
     }
-
-    return buf.toOwnedSlice(arena);
 }
 
 fn writeRule(
@@ -206,4 +243,41 @@ test "missing socket grants are errors rather than silently omitted rules" {
         .hide = &.{},
         .unix_sockets = &.{"/definitely/missing/agent-jail.sock"},
     }));
+}
+
+test "limited network renders the endpoint port, name-lookup refusal and trustd" {
+    const out = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = .{ .endpoint_port = 8790 } });
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(
+        \\(version 1)
+        \\(allow default)
+        \\(deny network*)
+        \\(allow network-outbound (remote tcp "localhost:8790"))
+        \\(deny mach-lookup (global-name "com.apple.dnssd.service"))
+        \\(allow mach-lookup (global-name "com.apple.trustd.agent"))
+        \\
+    , out);
+}
+
+test "network none allows nothing but keeps trustd; listen opens loopback" {
+    const none = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = .{} });
+    defer std.testing.allocator.free(none);
+    try std.testing.expect(std.mem.indexOf(u8, none, "(deny network*)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, none, "remote tcp") == null);
+    try std.testing.expect(std.mem.indexOf(u8, none, "local ip") == null);
+
+    const listen = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = .{ .endpoint_port = 1, .allow_listen = true } });
+    defer std.testing.allocator.free(listen);
+    try std.testing.expect(std.mem.indexOf(u8, listen, "(allow network-bind network-inbound (local ip \"localhost:*\"))\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listen, "(allow network-outbound (remote ip \"localhost:*\"))\n") != null);
+}
+
+test "unix socket endpoint and listed sockets follow the network denial" {
+    // /tmp resolves to itself on Linux and to /private/tmp on macOS.
+    const out = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .unix_sockets = &.{"/tmp"}, .network = .{} });
+    defer std.testing.allocator.free(out);
+    const deny = std.mem.indexOf(u8, out, "(deny network*)").?;
+    const allow = std.mem.indexOf(u8, out, "(allow network-outbound (remote unix-socket (literal \"").?;
+    try std.testing.expect(allow > deny);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(deny network-outbound (remote unix-socket))") == null);
 }

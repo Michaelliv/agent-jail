@@ -23,7 +23,7 @@ pub const version = "0.6.0";
 /// that is not.
 const handler_built = seccomp.implemented;
 const namespace_built = netns.implemented;
-const seatbelt_network_built = false;
+const seatbelt_network_built = true;
 
 pub const Host = struct {
     os: []const u8 = @tagName(builtin.os.tag),
@@ -180,6 +180,8 @@ pub fn decide(host: Host, p: Policy, force: Force) Report {
         if (p.hasFileRules()) r.files = .seatbelt;
         if (p.network.limited()) {
             if (seatbelt_network_built) r.network = .seatbelt else r.add("network: this launcher has no Seatbelt network rules");
+            if (p.network == .endpoints and p.network.endpoints.allow_loopback_listen)
+                r.add("network: allowLoopbackListen opens every loopback port (Seatbelt cannot tell the sandbox's own listeners)");
         }
         if (p.identity != null and !host.root) r.add("identity: switching to another uid needs root");
         return r;
