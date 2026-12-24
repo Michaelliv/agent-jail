@@ -33,10 +33,10 @@ const scratch = mkdtempSync(join(tmpdir(), "agent-jail-typecheck-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 const consumer = `import { spawn, probe, type JailPolicy, type SpawnOptions } from "agent-jail";
-import { startReferenceEndpoint, parseProxyHeader } from "agent-jail/testing";
+import { startReferenceProxy, parseProxyHeader } from "agent-jail/testing";
 const policy: JailPolicy = { files: { readOnly: ["/usr"], readWrite: [], hidden: ["/usr/share"] }, network: { mode: "open" }, require: "all" };
 const options: SpawnOptions = { detached: true, stdio: "ignore" };
-export const used = [spawn, probe, startReferenceEndpoint, parseProxyHeader, policy, options];
+export const used = [spawn, probe, startReferenceProxy, parseProxyHeader, policy, options];
 `;
 
 function project(name: string, module: string, moduleResolution: string): string {

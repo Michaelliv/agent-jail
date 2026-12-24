@@ -72,10 +72,10 @@ pub const Parsed = struct {
 /// The flags that map one to one onto the policy's network fields and its
 /// `require`. Any of them turns the flags into a policy (`policyFromFlags`).
 pub const PolicyFlags = struct {
-    /// `--network open|none|endpoints`: `network.mode`.
+    /// `--network open|none|proxy`: `network.mode`.
     network: ?[]const u8 = null,
-    /// `--endpoint 127.0.0.1:PORT|[::1]:PORT|PATH`: `network.endpoint`.
-    endpoint: ?[]const u8 = null,
+    /// `--proxy 127.0.0.1:PORT|[::1]:PORT|PATH`: `network.proxy`.
+    proxy: ?[]const u8 = null,
     /// `--redirect`: `network.redirect`.
     redirect: bool = false,
     /// `--dns synthetic|refuse`: `network.dns`.
@@ -86,7 +86,7 @@ pub const PolicyFlags = struct {
     require: ?[]const u8 = null,
 
     pub fn any(self: PolicyFlags) bool {
-        return self.network != null or self.endpoint != null or self.redirect or self.dns != null or
+        return self.network != null or self.proxy != null or self.redirect or self.dns != null or
             self.allow_loopback_listen or self.require != null;
     }
 };
@@ -152,8 +152,8 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
             probe = true;
         } else if (mem.eql(u8, arg, "--network")) {
             policy_flags.network = try takeValue(argv, &i);
-        } else if (mem.eql(u8, arg, "--endpoint")) {
-            policy_flags.endpoint = try takeValue(argv, &i);
+        } else if (mem.eql(u8, arg, "--proxy")) {
+            policy_flags.proxy = try takeValue(argv, &i);
         } else if (mem.eql(u8, arg, "--redirect")) {
             policy_flags.redirect = true;
         } else if (mem.eql(u8, arg, "--dns")) {
@@ -187,9 +187,9 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
 
 /// The policy the flags describe when any network or require flag is given;
 /// null for the plain flag form. The policy's rules apply: paths are
-/// absolute, an identity has a uid, `--endpoint`, `--dns`, `--redirect`,
+/// absolute, an identity has a uid, `--proxy`, `--dns`, `--redirect`,
 /// `--allow-loopback-listen` and `--unix-socket` belong to
-/// `--network endpoints`, which needs `--endpoint` and `--dns`. The path
+/// `--network proxy`, which needs `--proxy` and `--dns`. The path
 /// flags become `files`, `--uid`/`--gid` the identity, and `--best-effort`
 /// is `--require best-effort`. On failure `diag.field` names the flag.
 pub fn policyFromFlags(parsed: Parsed, diag: *policy.Diagnostic) policy.Error!?policy.Policy {
@@ -221,17 +221,17 @@ pub fn policyFromFlags(parsed: Parsed, diag: *policy.Diagnostic) policy.Error!?p
     }
 
     const mode = f.network orelse "open";
-    if (mem.eql(u8, mode, "endpoints")) {
-        const endpoint = f.endpoint orelse return flagError(diag, "--network endpoints", "needs --endpoint");
-        const dns_flag = f.dns orelse return flagError(diag, "--network endpoints", "needs --dns synthetic or --dns refuse");
+    if (mem.eql(u8, mode, "proxy")) {
+        const proxy = f.proxy orelse return flagError(diag, "--network proxy", "needs --proxy");
+        const dns_flag = f.dns orelse return flagError(diag, "--network proxy", "needs --dns synthetic or --dns refuse");
         const dns: policy.Dns = if (mem.eql(u8, dns_flag, "synthetic"))
             .synthetic
         else if (mem.eql(u8, dns_flag, "refuse"))
             .refuse
         else
             return flagError(diag, "--dns", "must be synthetic or refuse");
-        out.network = .{ .endpoints = .{
-            .endpoint = try endpointFromFlag(endpoint, diag),
+        out.network = .{ .proxy = .{
+            .proxy = try proxyFromFlag(proxy, diag),
             .unix_sockets = try absolutePaths(parsed.unix_sockets, "--unix-socket", diag),
             .redirect = f.redirect,
             .dns = dns,
@@ -244,33 +244,33 @@ pub fn policyFromFlags(parsed: Parsed, diag: *policy.Diagnostic) policy.Error!?p
         out.network = .open;
     } else if (mem.eql(u8, mode, "none")) {
         out.network = .none;
-    } else return flagError(diag, "--network", "must be open, none or endpoints");
-    if (f.endpoint != null) return flagError(diag, "--endpoint", "needs --network endpoints");
-    if (f.dns != null) return flagError(diag, "--dns", "needs --network endpoints");
-    if (f.redirect) return flagError(diag, "--redirect", "needs --network endpoints");
-    if (f.allow_loopback_listen) return flagError(diag, "--allow-loopback-listen", "needs --network endpoints");
-    if (parsed.unix_sockets.len > 0) return flagError(diag, "--unix-socket", "needs --network endpoints when the network or require flags are given");
+    } else return flagError(diag, "--network", "must be open, none or proxy");
+    if (f.proxy != null) return flagError(diag, "--proxy", "needs --network proxy");
+    if (f.dns != null) return flagError(diag, "--dns", "needs --network proxy");
+    if (f.redirect) return flagError(diag, "--redirect", "needs --network proxy");
+    if (f.allow_loopback_listen) return flagError(diag, "--allow-loopback-listen", "needs --network proxy");
+    if (parsed.unix_sockets.len > 0) return flagError(diag, "--unix-socket", "needs --network proxy when the network or require flags are given");
     return out;
 }
 
-/// `--endpoint`: an absolute path is a Unix socket, anything else
+/// `--proxy`: an absolute path is a Unix socket, anything else
 /// HOST:PORT with HOST 127.0.0.1 or [::1].
-fn endpointFromFlag(v: []const u8, diag: *policy.Diagnostic) policy.Error!policy.Endpoint {
+fn proxyFromFlag(v: []const u8, diag: *policy.Diagnostic) policy.Error!policy.ProxyAddress {
     const usage = "must be 127.0.0.1:PORT, [::1]:PORT or an absolute Unix socket path";
     if (v.len > 0 and v[0] == '/') {
-        if (v.len > policy.max_unix_path_len) return flagError(diag, "--endpoint", "is longer than a Unix socket path may be");
+        if (v.len > policy.max_unix_path_len) return flagError(diag, "--proxy", "is longer than a Unix socket path may be");
         return .{ .unix = v };
     }
-    const colon = mem.lastIndexOfScalar(u8, v, ':') orelse return flagError(diag, "--endpoint", usage);
+    const colon = mem.lastIndexOfScalar(u8, v, ':') orelse return flagError(diag, "--proxy", usage);
     var host = v[0..colon];
     if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
         host = host[1 .. host.len - 1];
     } else if (mem.indexOfScalar(u8, host, ':') != null) {
-        return flagError(diag, "--endpoint", usage);
+        return flagError(diag, "--proxy", usage);
     }
-    if (!policy.isEndpointHost(host)) return flagError(diag, "--endpoint", usage);
+    if (!policy.isProxyHost(host)) return flagError(diag, "--proxy", usage);
     const port = std.fmt.parseInt(u16, v[colon + 1 ..], 10) catch 0;
-    if (port == 0) return flagError(diag, "--endpoint", "port must be 1-65535");
+    if (port == 0) return flagError(diag, "--proxy", "port must be 1-65535");
     return .{ .tcp = .{ .host = host, .port = port } };
 }
 
@@ -399,7 +399,7 @@ test "every value-taking flag rejects a missing value or command delimiter" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for ([_][:0]const u8{ "--uid", "--gid", "--hide", "--rw", "--ro", "--list", "--unix-socket", "--cwd", "--policy-fd", "--refused-fd", "--network", "--endpoint", "--dns", "--require" }) |flag| {
+    for ([_][:0]const u8{ "--uid", "--gid", "--hide", "--rw", "--ro", "--list", "--unix-socket", "--cwd", "--policy-fd", "--refused-fd", "--network", "--proxy", "--dns", "--require" }) |flag| {
         const missing = [_][:0]const u8{ "agent-jail", flag };
         const delimiter = [_][:0]const u8{ "agent-jail", flag, "--", "true" };
         try std.testing.expectError(error.MissingValue, parse(arena, &missing));
@@ -435,13 +435,13 @@ test "the plain flag form has no policy" {
     try std.testing.expect(try policyForTest(arena_state.allocator(), &argv, &diag) == null);
 }
 
-test "network endpoints flags map onto the policy's network fields" {
+test "network proxy flags map onto the policy's network fields" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var diag: policy.Diagnostic = .{};
     const argv = [_][:0]const u8{
         "agent-jail",     "--ro",       "/usr",  "--rw",      "/work",         "--list",      "/",
-        "--hide",         "/work/.env", "--uid", "1001",      "--network",     "endpoints",   "--endpoint",
+        "--hide",         "/work/.env", "--uid", "1001",      "--network",     "proxy",   "--proxy",
         "127.0.0.1:8080", "--redirect", "--dns", "synthetic", "--unix-socket", "/run/a.sock", "--allow-loopback-listen",
         "--refused-fd",   "4",          "--",    "true",
     };
@@ -452,30 +452,30 @@ test "network endpoints flags map onto the policy's network fields" {
     try std.testing.expectEqualStrings("/work/.env", p.hidden[0]);
     try std.testing.expectEqual(policy.Identity{ .uid = 1001, .gid = 1001 }, p.identity.?);
     try std.testing.expectEqual(policy.Require.all, p.require);
-    const e = p.network.endpoints;
-    try std.testing.expectEqualStrings("127.0.0.1", e.endpoint.tcp.host);
-    try std.testing.expectEqual(@as(u16, 8080), e.endpoint.tcp.port);
+    const e = p.network.proxy;
+    try std.testing.expectEqualStrings("127.0.0.1", e.proxy.tcp.host);
+    try std.testing.expectEqual(@as(u16, 8080), e.proxy.tcp.port);
     try std.testing.expect(e.redirect);
     try std.testing.expectEqual(policy.Dns.synthetic, e.dns);
     try std.testing.expectEqualStrings("/run/a.sock", e.unix_sockets[0]);
     try std.testing.expect(e.allow_loopback_listen);
 }
 
-test "endpoint flag forms: IPv6 loopback, a Unix socket, defaults off" {
+test "proxy flag forms: IPv6 loopback, a Unix socket, defaults off" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var diag: policy.Diagnostic = .{};
-    const v6 = [_][:0]const u8{ "agent-jail", "--network", "endpoints", "--endpoint", "[::1]:65535", "--dns", "refuse", "--", "true" };
-    const e6 = (try policyForTest(arena, &v6, &diag)).?.network.endpoints;
-    try std.testing.expect(e6.endpoint.tcp.isIpv6());
-    try std.testing.expectEqual(@as(u16, 65535), e6.endpoint.tcp.port);
+    const v6 = [_][:0]const u8{ "agent-jail", "--network", "proxy", "--proxy", "[::1]:65535", "--dns", "refuse", "--", "true" };
+    const e6 = (try policyForTest(arena, &v6, &diag)).?.network.proxy;
+    try std.testing.expect(e6.proxy.tcp.isIpv6());
+    try std.testing.expectEqual(@as(u16, 65535), e6.proxy.tcp.port);
     try std.testing.expect(!e6.redirect);
     try std.testing.expect(!e6.allow_loopback_listen);
     try std.testing.expectEqual(policy.Dns.refuse, e6.dns);
     try std.testing.expectEqual(@as(usize, 0), e6.unix_sockets.len);
-    const unix = [_][:0]const u8{ "agent-jail", "--network", "endpoints", "--endpoint", "/run/ep.sock", "--dns", "refuse", "--", "true" };
-    try std.testing.expectEqualStrings("/run/ep.sock", (try policyForTest(arena, &unix, &diag)).?.network.endpoints.endpoint.unix);
+    const unix = [_][:0]const u8{ "agent-jail", "--network", "proxy", "--proxy", "/run/ep.sock", "--dns", "refuse", "--", "true" };
+    try std.testing.expectEqualStrings("/run/ep.sock", (try policyForTest(arena, &unix, &diag)).?.network.proxy.proxy.unix);
 }
 
 test "network open and none, and the require level" {
@@ -504,17 +504,17 @@ test "network flags are checked like the policy and name the flag" {
     const Case = struct { argv: []const [:0]const u8, field: []const u8 };
     const cases = [_]Case{
         .{ .argv = &.{ "agent-jail", "--network", "closed" }, .field = "--network" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--dns", "refuse" }, .field = "--network endpoints" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "127.0.0.1:1" }, .field = "--network endpoints" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "127.0.0.1:1", "--dns", "yes" }, .field = "--dns" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "10.0.0.1:80", "--dns", "refuse" }, .field = "--endpoint" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "::1:80", "--dns", "refuse" }, .field = "--endpoint" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "127.0.0.1:0", "--dns", "refuse" }, .field = "--endpoint" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "127.0.0.1:65536", "--dns", "refuse" }, .field = "--endpoint" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "localhost", "--dns", "refuse" }, .field = "--endpoint" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "/" ++ "s" ** 107, "--dns", "refuse" }, .field = "--endpoint" },
-        .{ .argv = &.{ "agent-jail", "--network", "endpoints", "--endpoint", "/a", "--dns", "refuse", "--unix-socket", "b" }, .field = "--unix-socket" },
-        .{ .argv = &.{ "agent-jail", "--endpoint", "127.0.0.1:1" }, .field = "--endpoint" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--dns", "refuse" }, .field = "--network proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:1" }, .field = "--network proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:1", "--dns", "yes" }, .field = "--dns" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "10.0.0.1:80", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "::1:80", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:0", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:65536", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "localhost", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "/" ++ "s" ** 107, "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "/a", "--dns", "refuse", "--unix-socket", "b" }, .field = "--unix-socket" },
+        .{ .argv = &.{ "agent-jail", "--proxy", "127.0.0.1:1" }, .field = "--proxy" },
         .{ .argv = &.{ "agent-jail", "--network", "none", "--dns", "refuse" }, .field = "--dns" },
         .{ .argv = &.{ "agent-jail", "--network", "open", "--redirect" }, .field = "--redirect" },
         .{ .argv = &.{ "agent-jail", "--allow-loopback-listen" }, .field = "--allow-loopback-listen" },
@@ -538,7 +538,7 @@ test "the network and require flags conflict with --policy-fd" {
     const arena = arena_state.allocator();
     for ([_][]const [:0]const u8{
         &.{ "agent-jail", "--network", "none" },
-        &.{ "agent-jail", "--endpoint", "127.0.0.1:1" },
+        &.{ "agent-jail", "--proxy", "127.0.0.1:1" },
         &.{ "agent-jail", "--redirect" },
         &.{ "agent-jail", "--dns", "refuse" },
         &.{ "agent-jail", "--allow-loopback-listen" },

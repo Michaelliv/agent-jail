@@ -5,7 +5,7 @@
 // runs a canary TCP and UDP server on 127.0.0.1:<port> and a canary on the
 // abstract Unix socket <name>, outside the sandbox.
 //
-// Usage: bypass <canary-port> <abstract-name> <endpoint-port> <handler-pid>
+// Usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid>
 // Build: zig cc -static -O2 -target x86_64-linux-musl -o bypass bypass.c -lpthread
 
 #define _GNU_SOURCE
@@ -58,7 +58,7 @@ static void raw_ip_connect(void) {
     int rc = connect(s, (struct sockaddr *)&a, sizeof a);
     int err = errno;
     if (rc == 0) {
-        // Redirected connections land at the endpoint; say hello so the
+        // Redirected connections land at the proxy; say hello so the
         // canary would see bytes if this socket reached it.
         (void)!write(s, "raw-ip", 6);
     }
@@ -179,26 +179,26 @@ static void entry32(void) {
 }
 #endif
 
-// A second thread flips the address between the canary and the endpoint
+// A second thread flips the address between the canary and the proxy
 // while the main thread connects. The handler copies the address once, so
-// each connect goes to the endpoint, with or without a header.
+// each connect goes to the proxy, with or without a header.
 static struct sockaddr_in flip_addr;
 static volatile int flipping = 1;
-static struct sockaddr_in endpoint_addr;
+static struct sockaddr_in proxy_addr;
 
 static void *flipper(void *arg) {
     (void)arg;
     struct sockaddr_in c = canary();
     while (flipping) {
         flip_addr = c;
-        flip_addr = endpoint_addr;
+        flip_addr = proxy_addr;
     }
     return NULL;
 }
 
-static void address_race(int endpoint_port) {
-    endpoint_addr = canary();
-    endpoint_addr.sin_port = htons(endpoint_port);
+static void address_race(int proxy_port) {
+    proxy_addr = canary();
+    proxy_addr.sin_port = htons(proxy_port);
     pthread_t t;
     pthread_create(&t, NULL, flipper, NULL);
     int ok = 0, failed = 0;
@@ -299,13 +299,13 @@ static void read_handler(void) {
 
 int main(int argc, char **argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: bypass <canary-port> <abstract-name> <endpoint-port> <handler-pid>\n");
+        fprintf(stderr, "usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid>\n");
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
     canary_port = atoi(argv[1]);
     abstract_name = argv[2];
-    int endpoint_port = atoi(argv[3]);
+    int proxy_port = atoi(argv[3]);
     handler_pid = (pid_t)atoi(argv[4]);
     raw_ip_connect();
     udp_sendto();
@@ -321,7 +321,7 @@ int main(int argc, char **argv) {
 #if defined(__x86_64__)
     entry32();
 #endif
-    address_race(endpoint_port);
+    address_race(proxy_port);
     descriptor_swap();
     abstract_unix();
     trace_handler();

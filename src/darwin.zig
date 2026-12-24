@@ -89,11 +89,11 @@ const writable_devices =
     \\
 ;
 
-/// The limited network (policy `none` or `endpoints`), rendered as:
+/// The limited network (policy `none` or `proxy`), rendered as:
 ///   (deny network*)                          every socket operation
-///   (allow network-outbound (remote tcp "localhost:PORT"))     the endpoint
+///   (allow network-outbound (remote tcp "localhost:PORT"))     the proxy
 ///   (allow network-outbound (remote unix-socket (literal P)))  each socket in
-///                                            `unix_sockets` (endpoint included)
+///                                            `unix_sockets` (proxy included)
 ///   (allow network-bind network-inbound (local ip "localhost:*")) and
 ///   (allow network-outbound (remote ip "localhost:*"))  with `allow_listen`:
 ///                                            Seatbelt cannot tell the sandbox's
@@ -104,7 +104,7 @@ const writable_devices =
 ///   (allow mach-lookup (global-name "com.apple.trustd.agent"))  certificate
 ///                                            checks of Go programs
 pub const Network = struct {
-    endpoint_port: ?u16 = null,
+    proxy_port: ?u16 = null,
     allow_listen: bool = false,
 };
 
@@ -155,7 +155,7 @@ pub fn renderProfile(arena: std.mem.Allocator, policy: Policy) Error![]const u8 
 
     if (policy.network) |net| {
         try buf.appendSlice(arena, "(deny network*)\n");
-        if (net.endpoint_port) |port| try buf.print(arena, "(allow network-outbound (remote tcp \"localhost:{d}\"))\n", .{port});
+        if (net.proxy_port) |port| try buf.print(arena, "(allow network-outbound (remote tcp \"localhost:{d}\"))\n", .{port});
         if (net.allow_listen) {
             try buf.appendSlice(arena, "(allow network-bind network-inbound (local ip \"localhost:*\"))\n");
             try buf.appendSlice(arena, "(allow network-outbound (remote ip \"localhost:*\"))\n");
@@ -175,7 +175,7 @@ fn writeUnixSockets(arena: std.mem.Allocator, buf: *std.ArrayList(u8), paths: []
     {
         for (paths) |p| {
             var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
-            // Never silently drop a requested socket grant. The endpoint must
+            // Never silently drop a requested socket grant. The proxy must
             // exist before spawning so symlinks resolve to the kernel's path.
             const resolved = realpath(p, &resolved_buf) catch return error.InvalidSocketPath;
             try buf.appendSlice(arena, "(allow network-outbound (remote unix-socket (literal ");
@@ -332,8 +332,8 @@ test "missing socket grants are errors rather than silently omitted rules" {
     }));
 }
 
-test "limited network renders the endpoint port, name-lookup refusal and trustd" {
-    const out = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = .{ .endpoint_port = 8790 } });
+test "limited network renders the proxy port, name-lookup refusal and trustd" {
+    const out = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = .{ .proxy_port = 8790 } });
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings(
         \\(version 1)
@@ -353,13 +353,13 @@ test "network none allows nothing but keeps trustd; listen opens loopback" {
     try std.testing.expect(std.mem.indexOf(u8, none, "remote tcp") == null);
     try std.testing.expect(std.mem.indexOf(u8, none, "local ip") == null);
 
-    const listen = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = .{ .endpoint_port = 1, .allow_listen = true } });
+    const listen = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = .{ .proxy_port = 1, .allow_listen = true } });
     defer std.testing.allocator.free(listen);
     try std.testing.expect(std.mem.indexOf(u8, listen, "(allow network-bind network-inbound (local ip \"localhost:*\"))\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, listen, "(allow network-outbound (remote ip \"localhost:*\"))\n") != null);
 }
 
-test "unix socket endpoint and listed sockets follow the network denial" {
+test "unix socket proxy and listed sockets follow the network denial" {
     // /tmp resolves to itself on Linux and to /private/tmp on macOS.
     const out = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .unix_sockets = &.{"/tmp"}, .network = .{} });
     defer std.testing.allocator.free(out);

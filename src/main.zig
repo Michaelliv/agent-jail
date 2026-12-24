@@ -181,9 +181,9 @@ fn runPolicy(gpa: std.mem.Allocator, parsed: *Args.Parsed, p: policy.Policy, std
     if (report.notEnforced().len > 0 and p.require == .all) return 1;
 
     var unix_sockets: std.ArrayList([]const u8) = .empty;
-    if (p.network == .endpoints) {
-        const e = p.network.endpoints;
-        if (e.endpoint == .unix) try unix_sockets.append(gpa, e.endpoint.unix);
+    if (p.network == .proxy) {
+        const e = p.network.proxy;
+        if (e.proxy == .unix) try unix_sockets.append(gpa, e.proxy.unix);
         try unix_sockets.appendSlice(gpa, e.unix_sockets);
     }
     defer unix_sockets.deinit(gpa);
@@ -269,25 +269,25 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\                         Enforced on macOS. Other hosts refuse unless
         \\                         --best-effort (warns, no socket isolation).
         \\                         Does not restrict TCP/UDP or socket creation.
-        \\                         With --network endpoints: see Network.
+        \\                         With --network proxy: see Network.
         \\
         \\Network and require level (the policy's network fields and require;
         \\any of these runs the flags as that policy, as with --policy-fd: the
         \\probe picks the mechanisms, and paths must be absolute):
-        \\  --network MODE         open (default), none or endpoints.
-        \\  --endpoint ADDR        With endpoints, required: the only destination,
+        \\  --network MODE         open (default), none or proxy.
+        \\  --proxy ADDR        With proxy, required: the only destination,
         \\                         a listener the caller owns: 127.0.0.1:PORT,
         \\                         [::1]:PORT or an absolute Unix socket path.
-        \\  --dns MODE             With endpoints, required: synthetic (names get
-        \\                         198.18.0.0/15 addresses, carried to the endpoint
+        \\  --dns MODE             With proxy, required: synthetic (names get
+        \\                         198.18.0.0/15 addresses, carried to the proxy
         \\                         in the PROXY header; Linux) or refuse.
-        \\  --redirect             With endpoints: TCP to other destinations
-        \\                         arrives at the endpoint with a PROXY v2 header
+        \\  --redirect             With proxy: TCP to other destinations
+        \\                         arrives at the proxy with a PROXY v2 header
         \\                         (Linux); without it, it is refused.
-        \\  --unix-socket PATH     With endpoints: a further Unix socket the
+        \\  --unix-socket PATH     With proxy: a further Unix socket the
         \\                         sandbox may connect to. Repeatable.
         \\  --allow-loopback-listen
-        \\                         With endpoints: the sandbox may listen on
+        \\                         With proxy: the sandbox may listen on
         \\                         loopback.
         \\  --require LEVEL        all (default): a limit no mechanism enforces
         \\                         stops the spawn; best-effort: one warning line
@@ -306,7 +306,7 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\Policy (in place of the path, identity, socket, network and require
         \\flags):
         \\  --policy-fd N          Read the policy JSON from descriptor N: files,
-        \\                         network (open | none | endpoints), identity,
+        \\                         network (open | none | proxy), identity,
         \\                         require. See npm/agent-jail/src/index.ts.
         \\  --refused-fd N         Write one JSON line per refused connection to
         \\                         descriptor N, with --policy-fd or the network

@@ -190,7 +190,7 @@ pub fn decide(host: Host, p: Policy, force: Force) Report {
         }
         if (p.network.limited()) {
             if (seatbelt_network_built) r.network = .seatbelt else r.add("network: this launcher has no Seatbelt network rules");
-            if (p.network == .endpoints and p.network.endpoints.allow_loopback_listen)
+            if (p.network == .proxy and p.network.proxy.allow_loopback_listen)
                 r.add("network: allowLoopbackListen opens every loopback port (Seatbelt cannot tell the sandbox's own listeners)");
         }
         if (p.identity != null and !host.root) r.add("identity: switching to another uid needs root");
@@ -236,8 +236,8 @@ pub fn decide(host: Host, p: Policy, force: Force) Report {
 
     switch (p.network) {
         .open => {},
-        .none, .endpoints => {
-            const e: ?policy_mod.Endpoints = if (p.network == .endpoints) p.network.endpoints else null;
+        .none, .proxy => {
+            const e: ?policy_mod.Proxy = if (p.network == .proxy) p.network.proxy else null;
             const handler_ok = handler_built and host.seccomp_notify and host.seccomp_addfd;
             const namespace_ok = namespace_built and host.network_namespaces;
             // The seccomp handler limits Unix socket connections too; the
@@ -330,11 +330,11 @@ const linux_host: Host = .{
     .seccomp_addfd_send = true,
 };
 
-fn endpointsPolicy(redirect: bool) Policy {
+fn proxyPolicy(redirect: bool) Policy {
     return .{
         .read_only = &.{"/usr"},
         .read_write = &.{"/work"},
-        .network = .{ .endpoints = .{ .endpoint = .{ .tcp = .{ .host = "127.0.0.1", .port = 9 } }, .redirect = redirect, .dns = .synthetic } },
+        .network = .{ .proxy = .{ .proxy = .{ .tcp = .{ .host = "127.0.0.1", .port = 9 } }, .redirect = redirect, .dns = .synthetic } },
         .identity = .{ .uid = 1001, .gid = 1001 },
     };
 }
@@ -348,18 +348,18 @@ test "open network: files by Landlock, nothing for the network" {
     try std.testing.expectEqual(@as(usize, 0), r.notEnforced().len);
 }
 
-test "endpoints on a host with both: the seccomp handler, with Landlock's port rule" {
+test "proxy on a host with both: the seccomp handler, with Landlock's port rule" {
     if (!handler_built) return error.SkipZigTest;
-    const r = decide(linux_host, endpointsPolicy(true), .auto);
+    const r = decide(linux_host, proxyPolicy(true), .auto);
     try std.testing.expectEqual(NetworkMechanism.@"seccomp-handler", r.network);
     try std.testing.expect(r.redirects);
     try std.testing.expect(r.landlock_port_rule);
     try std.testing.expectEqual(@as(usize, 0), r.notEnforced().len);
 }
 
-test "endpoints forced to the namespace: Unix sockets are reported as not limited" {
+test "proxy forced to the namespace: Unix sockets are reported as not limited" {
     if (!namespace_built) return error.SkipZigTest;
-    const r = decide(linux_host, endpointsPolicy(true), .network_namespace);
+    const r = decide(linux_host, proxyPolicy(true), .network_namespace);
     try std.testing.expectEqual(NetworkMechanism.@"network-namespace", r.network);
     try std.testing.expect(r.redirects);
     try std.testing.expect(!r.landlock_port_rule);
@@ -373,7 +373,7 @@ test "no Landlock, no notification, not root: everything is reported" {
     h.mount_namespace = false;
     h.seccomp_notify = false;
     h.network_namespaces = false;
-    const r = decide(h, endpointsPolicy(true), .auto);
+    const r = decide(h, proxyPolicy(true), .auto);
     try std.testing.expectEqual(FilesMechanism.none, r.files);
     try std.testing.expectEqual(NetworkMechanism.none, r.network);
     try std.testing.expectEqual(@as(usize, 3), r.notEnforced().len);
@@ -385,7 +385,7 @@ test "root without Landlock: uid-only files" {
     var h = linux_host;
     h.landlock_abi = 0;
     h.mount_namespace = false;
-    const r = decide(h, endpointsPolicy(false), .auto);
+    const r = decide(h, proxyPolicy(false), .auto);
     try std.testing.expectEqual(FilesMechanism.@"uid-only", r.files);
     try std.testing.expectEqual(NetworkMechanism.@"seccomp-handler", r.network);
     try std.testing.expect(!r.redirects);
@@ -396,7 +396,7 @@ test "macOS: Seatbelt for files and network, never redirects" {
     if (!seatbelt_network_built) return error.SkipZigTest;
     var h = linux_host;
     h.os = "macos";
-    const r = decide(h, endpointsPolicy(true), .auto);
+    const r = decide(h, proxyPolicy(true), .auto);
     try std.testing.expectEqual(FilesMechanism.seatbelt, r.files);
     try std.testing.expectEqual(NetworkMechanism.seatbelt, r.network);
     try std.testing.expect(!r.redirects);
@@ -430,7 +430,7 @@ test "report JSON carries every field" {
     if (!handler_built) return error.SkipZigTest;
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
-    try writeJson(&aw.writer, linux_host, decide(linux_host, endpointsPolicy(true), .auto));
+    try writeJson(&aw.writer, linux_host, decide(linux_host, proxyPolicy(true), .auto));
     const out = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "\"network\":\"seccomp-handler\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"landlockAbi\":8") != null);

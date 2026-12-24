@@ -1,5 +1,5 @@
 /**
- * The reference endpoint (`agent-jail/testing`): a listener that stands in for whoever owns a policy's endpoint, for
+ * The reference proxy (`agent-jail/testing`): a listener that stands in for whoever owns a policy's proxy, for
  * tests and local development. It records every connection with its PROXY protocol v2 header (original destination,
  * host name, process id) and can forward it:
  *   - a redirected connection (it starts with a PROXY header) to its original destination, or to the address
@@ -9,9 +9,9 @@
  * and copies bytes both ways.
  *
  * @example
- * import { startReferenceEndpoint } from "agent-jail/testing";
- * const ep = await startReferenceEndpoint({ forward: true, resolve: (name) => (name === "git.test" ? "127.0.0.1" : undefined) });
- * const policy = { ..., network: { mode: "endpoints", endpoint: ep.endpoint, redirect: true, dns: "synthetic" } };
+ * import { startReferenceProxy } from "agent-jail/testing";
+ * const ep = await startReferenceProxy({ forward: true, resolve: (name) => (name === "git.test" ? "127.0.0.1" : undefined) });
+ * const policy = { ..., network: { mode: "proxy", proxy: ep.proxy, redirect: true, dns: "synthetic" } };
  * const conn = await ep.waitFor((c) => c.header?.destination?.port === 22);
  * await ep.close();
  */
@@ -20,7 +20,7 @@ import { type ProxyHeader, parseProxyHeader } from "./proxy-header.js";
 
 export { encodeProxyHeader, parseProxyHeader, type ProxyAddress, type ProxyHeader, PP2_TYPE_AGENT_JAIL_PID, PP2_TYPE_AUTHORITY, PROXY_V2_SIGNATURE } from "./proxy-header.js";
 
-export interface ReferenceEndpointOptions {
+export interface ReferenceProxyOptions {
   /** Where to listen; default a free TCP port on 127.0.0.1. */
   listen?: { tcp: { host?: "127.0.0.1" | "::1"; port?: number } } | { unix: string };
   /** Connect each connection to its destination and copy bytes both ways. Default false: record only. */
@@ -28,7 +28,7 @@ export interface ReferenceEndpointOptions {
   /** The address to connect to for a host name (the header's authority, a CONNECT or URL host); undefined: the name
    *  itself. Tests map test names to local servers here, so no lookup leaves the machine. */
   resolve?: (name: string) => string | undefined;
-  /** With `forward`: whether the endpoint may connect to a target (after `resolve`); a refused connection is closed
+  /** With `forward`: whether the proxy may connect to a target (after `resolve`); a refused connection is closed
    *  and recorded with a `forwardError`. Default: every target. Tests keep everything on the machine with it. */
   allow?: (target: { host: string; port: number }) => boolean;
   /** Without `forward`: bytes written back once the first bytes after any header arrived (or 1 s passed); the
@@ -43,7 +43,7 @@ export interface RecordedConnection {
   header?: ProxyHeader;
   /** The request of a program that used proxy settings. */
   proxyRequest?: { method: string; target: string };
-  /** Where the endpoint connected, with `forward`. */
+  /** Where the proxy connected, with `forward`. */
   forwardedTo?: { host: string; port: number };
   /** Why forwarding failed, when it did. */
   forwardError?: string;
@@ -54,9 +54,9 @@ export interface RecordedConnection {
   closed: boolean;
 }
 
-export interface ReferenceEndpoint {
-  /** The endpoint in the shape `JailPolicy.network.endpoint` takes. */
-  endpoint: { tcp: { host: "127.0.0.1" | "::1"; port: number } } | { unix: string };
+export interface ReferenceProxy {
+  /** The proxy in the shape `JailPolicy.network.proxy` takes. */
+  proxy: { tcp: { host: "127.0.0.1" | "::1"; port: number } } | { unix: string };
   connections: RecordedConnection[];
   /** Resolves with the first recorded connection (past or future) that matches; rejects after `timeoutMs`. */
   waitFor(predicate?: (c: RecordedConnection) => boolean, timeoutMs?: number): Promise<RecordedConnection>;
@@ -65,7 +65,7 @@ export interface ReferenceEndpoint {
 
 const MAX_PREFIX = 64 * 1024;
 
-export async function startReferenceEndpoint(options: ReferenceEndpointOptions = {}): Promise<ReferenceEndpoint> {
+export async function startReferenceProxy(options: ReferenceProxyOptions = {}): Promise<ReferenceProxy> {
   const connections: RecordedConnection[] = [];
   const waiters: Array<{ predicate: (c: RecordedConnection) => boolean; resolve: (c: RecordedConnection) => void }> = [];
   const sockets = new Set<Socket>();
@@ -199,16 +199,16 @@ export async function startReferenceEndpoint(options: ReferenceEndpointOptions =
     else server.listen(listen.tcp.port ?? 0, listen.tcp.host ?? "127.0.0.1", () => resolve());
   });
 
-  let endpoint: ReferenceEndpoint["endpoint"];
+  let proxy: ReferenceProxy["proxy"];
   if ("unix" in listen) {
-    endpoint = { unix: listen.unix };
+    proxy = { unix: listen.unix };
   } else {
     const a = server.address() as AddressInfo;
-    endpoint = { tcp: { host: listen.tcp.host ?? "127.0.0.1", port: a.port } };
+    proxy = { tcp: { host: listen.tcp.host ?? "127.0.0.1", port: a.port } };
   }
 
   return {
-    endpoint,
+    proxy,
     connections,
     waitFor(predicate = () => true, timeoutMs = 5000) {
       const found = connections.find(predicate);
@@ -218,7 +218,7 @@ export async function startReferenceEndpoint(options: ReferenceEndpointOptions =
         const timer = setTimeout(() => {
           const i = waiters.indexOf(entry);
           if (i >= 0) waiters.splice(i, 1);
-          reject(new Error(`reference endpoint: no matching connection within ${timeoutMs} ms (${connections.length} recorded)`));
+          reject(new Error(`reference proxy: no matching connection within ${timeoutMs} ms (${connections.length} recorded)`));
         }, timeoutMs);
         waiters.push(entry);
       });

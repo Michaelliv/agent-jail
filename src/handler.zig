@@ -9,10 +9,10 @@
 //! nothing. Decisions, per call:
 //!
 //!   connect, TCP socket:
-//!     the endpoint                      -> connect there, no header
+//!     the proxy                      -> connect there, no header
 //!     loopback port bound in this tree  -> connect there (dev servers)
 //!     port 53, dns "synthetic"          -> a socket to the handler's resolver
-//!     anything else, redirect on        -> connect to the endpoint, write the
+//!     anything else, redirect on        -> connect to the proxy, write the
 //!                                          PROXY v2 header (destination, name
 //!                                          of a synthetic address, pid)
 //!     anything else, redirect off       -> ECONNREFUSED, recorded
@@ -20,7 +20,7 @@
 //!   every IPv4/IPv6 datagram socket):
 //!     port 53, dns "synthetic"          -> a socket to the handler's resolver
 //!     anything else                     -> EACCES, recorded as udp
-//!   connect, Unix socket: the endpoint's or a listed path -> connect there;
+//!   connect, Unix socket: the proxy's or a listed path -> connect there;
 //!     anything else (abstract names included) -> EACCES, recorded as unix
 //!   bind, TCP: with allowLoopbackListen, bind a fresh socket on loopback
 //!     (0.0.0.0 and :: become 127.0.0.1 and ::1) and install it; else EACCES
@@ -41,9 +41,9 @@ const proxyv2 = @import("proxyv2.zig");
 const policy = @import("policy.zig");
 
 pub const Config = struct {
-    endpoint_tcp: ?netaddr.Ip = null,
-    endpoint_unix: ?[]const u8 = null,
-    /// Unix socket paths that may be connected (the endpoint's included).
+    proxy_tcp: ?netaddr.Ip = null,
+    proxy_unix: ?[]const u8 = null,
+    /// Unix socket paths that may be connected (the proxy's included).
     unix_allowed: []const []const u8 = &.{},
     redirect: bool = false,
     dns_synthetic: bool = false,
@@ -56,13 +56,13 @@ pub const Config = struct {
         var c: Config = .{ .refused_fd = refused_fd, .addfd_send = addfd_send };
         switch (n) {
             .open, .none => {},
-            .endpoints => |e| {
-                switch (e.endpoint) {
-                    .tcp => |t| c.endpoint_tcp = if (t.isIpv6())
+            .proxy => |e| {
+                switch (e.proxy) {
+                    .tcp => |t| c.proxy_tcp = if (t.isIpv6())
                         .{ .v6 = true, .bytes = [_]u8{0} ** 15 ++ [_]u8{1}, .port = t.port }
                     else
                         netaddr.Ip.v4(127, 0, 0, 1, t.port),
-                    .unix => |u| c.endpoint_unix = u,
+                    .unix => |u| c.proxy_unix = u,
                 }
                 c.unix_allowed = e.unix_sockets;
                 c.redirect = e.redirect;
@@ -248,18 +248,18 @@ pub const Handler = struct {
     }
 
     fn connectTcp(self: *Handler, n: *const SECCOMP.notif, fd: i32, dst: netaddr.Ip) void {
-        if (self.cfg.endpoint_tcp) |ep| {
+        if (self.cfg.proxy_tcp) |ep| {
             if (dst.eql(ep)) return self.installConnected(n, fd, connectIp(ep));
         }
         if (dst.isLoopback() and self.bound_ports.contains(dst.port)) {
             return self.installConnected(n, fd, connectIp(dst));
         }
         if (dst.port == 53 and self.cfg.dns_synthetic) return self.installResolver(n, fd, true);
-        if (self.cfg.redirect and (self.cfg.endpoint_tcp != null or self.cfg.endpoint_unix != null)) {
-            const s = self.connectEndpoint();
+        if (self.cfg.redirect and (self.cfg.proxy_tcp != null or self.cfg.proxy_unix != null)) {
+            const s = self.connectProxy();
             if (s < 0) return self.fail(n.id, @enumFromInt(@as(u16, @intCast(-s))));
             var src = netaddr.Ip.v4(127, 0, 0, 1, 0);
-            if (self.cfg.endpoint_tcp != null) {
+            if (self.cfg.proxy_tcp != null) {
                 var sa: [128]u8 align(8) = undefined;
                 var sl: linux.socklen_t = sa.len;
                 if (linux.errno(linux.getsockname(s, @ptrCast(&sa), &sl)) == .SUCCESS) {
@@ -305,7 +305,7 @@ pub const Handler = struct {
     }
 
     fn unixAllowed(self: *const Handler, path: []const u8) bool {
-        if (self.cfg.endpoint_unix) |ep| if (std.mem.eql(u8, ep, path)) return true;
+        if (self.cfg.proxy_unix) |ep| if (std.mem.eql(u8, ep, path)) return true;
         for (self.cfg.unix_allowed) |p| if (std.mem.eql(u8, p, path)) return true;
         return false;
     }
@@ -362,9 +362,9 @@ pub const Handler = struct {
         self.reply(n.id, 0);
     }
 
-    fn connectEndpoint(self: *Handler) i32 {
-        if (self.cfg.endpoint_tcp) |ep| return connectIp(ep);
-        return connectUnixPath(self.cfg.endpoint_unix.?, linux.SOCK.STREAM);
+    fn connectProxy(self: *Handler) i32 {
+        if (self.cfg.proxy_tcp) |ep| return connectIp(ep);
+        return connectUnixPath(self.cfg.proxy_unix.?, linux.SOCK.STREAM);
     }
 
     fn onBind(self: *Handler, n: *const SECCOMP.notif) void {

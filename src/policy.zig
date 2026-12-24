@@ -5,7 +5,7 @@
 //!
 //! Example:
 //!   {"files":{"readOnly":["/usr"],"readWrite":["/work"],"listOnly":["/"]},
-//!    "network":{"mode":"endpoints","endpoint":{"tcp":{"host":"127.0.0.1","port":8080}},
+//!    "network":{"mode":"proxy","proxy":{"tcp":{"host":"127.0.0.1","port":8080}},
 //!               "redirect":true,"dns":"synthetic"},
 //!    "identity":{"uid":1001,"gid":1001},"require":"all"}
 
@@ -13,33 +13,33 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 
-pub const TcpEndpoint = struct {
+pub const TcpProxyAddress = struct {
     /// "127.0.0.1" or "::1".
     host: []const u8,
     port: u16,
 
-    pub fn isIpv6(self: TcpEndpoint) bool {
+    pub fn isIpv6(self: TcpProxyAddress) bool {
         return std.mem.eql(u8, self.host, "::1");
     }
 };
 
-pub const Endpoint = union(enum) {
-    tcp: TcpEndpoint,
+pub const ProxyAddress = union(enum) {
+    tcp: TcpProxyAddress,
     unix: []const u8,
 };
 
-/// True for the hosts a TCP endpoint may have: the endpoint listens on loopback.
-pub fn isEndpointHost(host: []const u8) bool {
+/// True for the hosts a TCP proxy may have: the proxy listens on loopback.
+pub fn isProxyHost(host: []const u8) bool {
     return std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1");
 }
 
-/// The longest Unix socket path an endpoint may have (sun_path holds 108 bytes with the NUL).
+/// The longest Unix socket path a proxy may have (sun_path holds 108 bytes with the NUL).
 pub const max_unix_path_len = 107;
 
 pub const Dns = enum { synthetic, refuse };
 
-pub const Endpoints = struct {
-    endpoint: Endpoint,
+pub const Proxy = struct {
+    proxy: ProxyAddress,
     unix_sockets: []const []const u8 = &.{},
     redirect: bool,
     dns: Dns,
@@ -49,7 +49,7 @@ pub const Endpoints = struct {
 pub const Network = union(enum) {
     open,
     none,
-    endpoints: Endpoints,
+    proxy: Proxy,
 
     pub fn limited(self: Network) bool {
         return self != .open;
@@ -110,7 +110,7 @@ pub const Error = error{ InvalidPolicy, OutOfMemory };
 
 /// Why the last `parse` failed, for the launcher's error line.
 pub const Diagnostic = struct {
-    /// The key that failed, e.g. "policy.network.endpoint.tcp.port"; empty when the whole document failed.
+    /// The key that failed, e.g. "policy.network.proxy.tcp.port"; empty when the whole document failed.
     field: []const u8 = "",
     message: []const u8 = "",
 };
@@ -164,11 +164,11 @@ fn parseNetwork(arena: Allocator, v: Value, diag: *Diagnostic) Error!Network {
         try onlyKeys(obj, &.{"mode"}, "policy.network", diag);
         return .none;
     }
-    if (!std.mem.eql(u8, mode, "endpoints")) return fail(diag, "policy.network.mode must be \"open\", \"none\" or \"endpoints\"");
+    if (!std.mem.eql(u8, mode, "proxy")) return fail(diag, "policy.network.mode must be \"open\", \"none\" or \"proxy\"");
 
-    try onlyKeys(obj, &.{ "mode", "endpoint", "unixSockets", "redirect", "dns", "allowLoopbackListen" }, "policy.network", diag);
-    var e: Endpoints = .{
-        .endpoint = try parseEndpoint(obj.get("endpoint") orelse return fail(diag, "policy.network.endpoint is required"), diag),
+    try onlyKeys(obj, &.{ "mode", "proxy", "unixSockets", "redirect", "dns", "allowLoopbackListen" }, "policy.network", diag);
+    var e: Proxy = .{
+        .proxy = try parseProxy(obj.get("proxy") orelse return fail(diag, "policy.network.proxy is required"), diag),
         .redirect = try expectBool(obj.get("redirect") orelse return fail(diag, "policy.network.redirect is required"), "policy.network.redirect", diag),
         .dns = undefined,
     };
@@ -180,24 +180,24 @@ fn parseNetwork(arena: Allocator, v: Value, diag: *Diagnostic) Error!Network {
     } else return fail(diag, "policy.network.dns must be \"synthetic\" or \"refuse\"");
     if (obj.get("unixSockets")) |u| e.unix_sockets = try pathList(arena, u, "policy.network.unixSockets", diag);
     if (obj.get("allowLoopbackListen")) |b| e.allow_loopback_listen = try expectBool(b, "policy.network.allowLoopbackListen", diag);
-    return .{ .endpoints = e };
+    return .{ .proxy = e };
 }
 
-fn parseEndpoint(v: Value, diag: *Diagnostic) Error!Endpoint {
-    const obj = try expectObject(v, "policy.network.endpoint", diag);
-    if (obj.count() != 1) return fail(diag, "policy.network.endpoint must have exactly one of \"tcp\" or \"unix\"");
+fn parseProxy(v: Value, diag: *Diagnostic) Error!ProxyAddress {
+    const obj = try expectObject(v, "policy.network.proxy", diag);
+    if (obj.count() != 1) return fail(diag, "policy.network.proxy must have exactly one of \"tcp\" or \"unix\"");
     if (obj.get("unix")) |u| {
-        const path = try expectString(u, "policy.network.endpoint.unix", diag);
-        if (!isAbsolute(path)) return fail(diag, "policy.network.endpoint.unix must be an absolute path");
-        if (path.len > max_unix_path_len) return fail(diag, "policy.network.endpoint.unix is longer than a Unix socket path may be");
+        const path = try expectString(u, "policy.network.proxy.unix", diag);
+        if (!isAbsolute(path)) return fail(diag, "policy.network.proxy.unix must be an absolute path");
+        if (path.len > max_unix_path_len) return fail(diag, "policy.network.proxy.unix is longer than a Unix socket path may be");
         return .{ .unix = path };
     }
-    const tcp = try expectObject(obj.get("tcp") orelse return fail(diag, "policy.network.endpoint must have exactly one of \"tcp\" or \"unix\""), "policy.network.endpoint.tcp", diag);
-    try onlyKeys(tcp, &.{ "host", "port" }, "policy.network.endpoint.tcp", diag);
-    const host = try expectString(tcp.get("host") orelse return fail(diag, "policy.network.endpoint.tcp.host is required"), "policy.network.endpoint.tcp.host", diag);
-    if (!isEndpointHost(host)) return fail(diag, "policy.network.endpoint.tcp.host must be \"127.0.0.1\" or \"::1\"");
-    const port = try expectU32(tcp.get("port") orelse return fail(diag, "policy.network.endpoint.tcp.port is required"), "policy.network.endpoint.tcp.port", diag);
-    if (port == 0 or port > 65535) return fail(diag, "policy.network.endpoint.tcp.port must be 1-65535");
+    const tcp = try expectObject(obj.get("tcp") orelse return fail(diag, "policy.network.proxy must have exactly one of \"tcp\" or \"unix\""), "policy.network.proxy.tcp", diag);
+    try onlyKeys(tcp, &.{ "host", "port" }, "policy.network.proxy.tcp", diag);
+    const host = try expectString(tcp.get("host") orelse return fail(diag, "policy.network.proxy.tcp.host is required"), "policy.network.proxy.tcp.host", diag);
+    if (!isProxyHost(host)) return fail(diag, "policy.network.proxy.tcp.host must be \"127.0.0.1\" or \"::1\"");
+    const port = try expectU32(tcp.get("port") orelse return fail(diag, "policy.network.proxy.tcp.port is required"), "policy.network.proxy.tcp.port", diag);
+    if (port == 0 or port > 65535) return fail(diag, "policy.network.proxy.tcp.port must be 1-65535");
     return .{ .tcp = .{ .host = host, .port = @intCast(port) } };
 }
 
@@ -281,12 +281,12 @@ fn parseForTest(arena: Allocator, json: []const u8) Error!Policy {
     return parse(arena, json, &diag);
 }
 
-test "a full endpoints policy parses" {
+test "a full proxy policy parses" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const p = try parseForTest(arena_state.allocator(),
         \\{"files":{"readOnly":["/usr"],"readWrite":["/work"],"listOnly":["/"],"hidden":["/data"]},
-        \\ "network":{"mode":"endpoints","endpoint":{"tcp":{"host":"127.0.0.1","port":8080}},
+        \\ "network":{"mode":"proxy","proxy":{"tcp":{"host":"127.0.0.1","port":8080}},
         \\            "unixSockets":["/run/a.sock"],"redirect":true,"dns":"synthetic","allowLoopbackListen":true},
         \\ "identity":{"uid":1001,"gid":1002},"require":"best-effort"}
     );
@@ -297,15 +297,15 @@ test "a full endpoints policy parses" {
     try std.testing.expectEqual(@as(u32, 1001), p.identity.?.uid);
     try std.testing.expectEqual(@as(u32, 1002), p.identity.?.gid);
     try std.testing.expectEqual(Require.best_effort, p.require);
-    const e = p.network.endpoints;
-    try std.testing.expectEqual(@as(u16, 8080), e.endpoint.tcp.port);
+    const e = p.network.proxy;
+    try std.testing.expectEqual(@as(u16, 8080), e.proxy.tcp.port);
     try std.testing.expect(e.redirect);
     try std.testing.expect(e.allow_loopback_listen);
     try std.testing.expectEqual(Dns.synthetic, e.dns);
     try std.testing.expectEqualStrings("/run/a.sock", e.unix_sockets[0]);
 }
 
-test "open and none policies parse; unix endpoint parses" {
+test "open and none policies parse; unix proxy parses" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -315,10 +315,10 @@ test "open and none policies parse; unix endpoint parses" {
     const none = try parseForTest(a, "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"none\"},\"require\":\"all\"}");
     try std.testing.expect(none.network == .none);
     const unix = try parseForTest(a,
-        \\{"files":{"readOnly":[],"readWrite":[]},"network":{"mode":"endpoints","endpoint":{"unix":"/run/e.sock"},"redirect":false,"dns":"refuse"},"require":"all"}
+        \\{"files":{"readOnly":[],"readWrite":[]},"network":{"mode":"proxy","proxy":{"unix":"/run/e.sock"},"redirect":false,"dns":"refuse"},"require":"all"}
     );
-    try std.testing.expectEqualStrings("/run/e.sock", unix.network.endpoints.endpoint.unix);
-    try std.testing.expectEqual(Dns.refuse, unix.network.endpoints.dns);
+    try std.testing.expectEqualStrings("/run/e.sock", unix.network.proxy.proxy.unix);
+    try std.testing.expectEqual(Dns.refuse, unix.network.proxy.dns);
 }
 
 test "malformed policies are rejected" {
@@ -335,10 +335,10 @@ test "malformed policies are rejected" {
         "{\"files\":{\"readOnly\":[],\"readWrite\":[],\"typo\":[]},\"network\":{\"mode\":\"open\"},\"require\":\"all\"}",
         "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"open\",\"redirect\":true},\"require\":\"all\"}",
         "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"closed\"},\"require\":\"all\"}",
-        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"endpoints\",\"endpoint\":{\"tcp\":{\"host\":\"10.0.0.1\",\"port\":1}},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
-        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"endpoints\",\"endpoint\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":70000}},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
-        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"endpoints\",\"endpoint\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":1}},\"redirect\":true},\"require\":\"all\"}",
-        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"endpoints\",\"endpoint\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":1},\"unix\":\"/a\"},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"proxy\",\"proxy\":{\"tcp\":{\"host\":\"10.0.0.1\",\"port\":1}},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"proxy\",\"proxy\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":70000}},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"proxy\",\"proxy\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":1}},\"redirect\":true},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"proxy\",\"proxy\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":1},\"unix\":\"/a\"},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
         "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"open\"},\"identity\":{\"uid\":-1,\"gid\":0},\"require\":\"all\"}",
     };
     for (bad) |json| {

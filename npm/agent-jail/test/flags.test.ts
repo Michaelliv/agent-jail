@@ -1,6 +1,6 @@
 // The network and require flags of the flag form: each runs the launcher directly with the flags and checks what the
-// processes could reach, as network.test.ts does for the same fields in a policy. The endpoint is the reference
-// endpoint.
+// processes could reach, as network.test.ts does for the same fields in a policy. The proxy is the reference
+// proxy.
 //
 // AGENT_JAIL_EXPECT_NETWORK and AGENT_JAIL_EXPECT_FILES make the run fail unless the probe of the flags reports those
 // mechanisms; AGENT_JAIL_NETWORK_MECHANISM forces the network mechanism.
@@ -12,7 +12,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { binaryPath, type RefusedConnection } from "../src/index.ts";
-import { startReferenceEndpoint, type ReferenceEndpoint } from "../src/testing.ts";
+import { startReferenceProxy, type ReferenceProxy } from "../src/testing.ts";
 
 const linux = process.platform === "linux";
 const expected = process.env.AGENT_JAIL_EXPECT_NETWORK;
@@ -27,7 +27,7 @@ const reply = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n
 
 let bin: string;
 let work: string;
-let ep: ReferenceEndpoint;
+let ep: ReferenceProxy;
 let port: number;
 let mechanism: string;
 
@@ -39,9 +39,9 @@ function baseFlags(): string[] {
   return out;
 }
 
-/** The endpoint flags with redirect and synthetic names, the defaults of these tests. */
-function endpointFlags(endpoint = `127.0.0.1:${port}`): string[] {
-  return ["--network", "endpoints", "--endpoint", endpoint, "--redirect", "--dns", "synthetic", "--require", "best-effort"];
+/** The proxy flags with redirect and synthetic names, the defaults of these tests. */
+function proxyFlags(proxy = `127.0.0.1:${port}`): string[] {
+  return ["--network", "proxy", "--proxy", proxy, "--redirect", "--dns", "synthetic", "--require", "best-effort"];
 }
 
 interface Result {
@@ -86,9 +86,9 @@ beforeAll(async () => {
   bin = binaryPath();
   work = mkdtempSync(join(tmpdir(), "agent-jail-flags-"));
   if (root) execFileSync("chown", [`${uid}:${gid}`, work]);
-  ep = await startReferenceEndpoint({ reply });
-  port = (ep.endpoint as { tcp: { port: number } }).tcp.port;
-  const probed = launcher(["--probe", ...baseFlags(), ...endpointFlags()]);
+  ep = await startReferenceProxy({ reply });
+  port = (ep.proxy as { tcp: { port: number } }).tcp.port;
+  const probed = launcher(["--probe", ...baseFlags(), ...proxyFlags()]);
   expect(probed.code).toBe(0);
   mechanism = JSON.parse(probed.stdout).report.network;
 });
@@ -100,7 +100,7 @@ afterAll(async () => {
 
 describe.skipIf(!linux)("network flags", () => {
   test("--probe with the flags reports the mechanism per limit", () => {
-    const r = JSON.parse(launcher(["--probe", ...baseFlags(), ...endpointFlags()]).stdout).report;
+    const r = JSON.parse(launcher(["--probe", ...baseFlags(), ...proxyFlags()]).stdout).report;
     if (expected) expect(r.network).toBe(expected);
     else expect(["seccomp-handler", "network-namespace"]).toContain(r.network);
     if (expectedFiles) expect(r.files).toBe(expectedFiles);
@@ -108,23 +108,23 @@ describe.skipIf(!linux)("network flags", () => {
     expect(JSON.parse(launcher(["--probe", "--network", "open", "--require", "all"]).stdout).report.network).toBe("none");
   });
 
-  test("--endpoint: a connection to the endpoint arrives without a header", async () => {
+  test("--proxy: a connection to the proxy arrives without a header", async () => {
     const before = ep.connections.length;
-    const r = await run(endpointFlags(), `curl -s -m 5 http://127.0.0.1:${port}/flag-direct`);
+    const r = await run(proxyFlags(), `curl -s -m 5 http://127.0.0.1:${port}/flag-direct`);
     expect(r.stdout).toBe("ok\n");
     const c = ep.connections.slice(before).find((x) => x.firstBytes.toString().includes("/flag-direct"));
     expect(c?.header).toBeUndefined();
   }, 30_000);
 
-  test("--redirect: an outside address arrives at the endpoint with its destination", async () => {
-    const r = await run(endpointFlags(), "curl -s -m 5 http://203.0.113.21:8080/flag-redirect");
+  test("--redirect: an outside address arrives at the proxy with its destination", async () => {
+    const r = await run(proxyFlags(), "curl -s -m 5 http://203.0.113.21:8080/flag-redirect");
     expect(r.stdout).toBe("ok\n");
     const c = await ep.waitFor((x) => x.firstBytes.toString().includes("/flag-redirect"));
     expect(c.header?.destination).toEqual({ address: "203.0.113.21", port: 8080 });
   }, 30_000);
 
   test("without --redirect an outside address is refused, and --refused-fd reports it", async () => {
-    const flags = endpointFlags().filter((f) => f !== "--redirect");
+    const flags = proxyFlags().filter((f) => f !== "--redirect");
     const before = ep.connections.length;
     const r = await run(flags, "curl -s -m 5 http://203.0.113.22:8081/; echo rc=$?");
     expect(r.stdout).not.toContain("ok");
@@ -136,7 +136,7 @@ describe.skipIf(!linux)("network flags", () => {
   }, 30_000);
 
   test("--dns synthetic: a name gets a synthetic address and its connection carries the name", async () => {
-    const r = await run(endpointFlags(), "getent hosts flag-named.test; curl -s -m 5 http://flag-named.test/flag-named");
+    const r = await run(proxyFlags(), "getent hosts flag-named.test; curl -s -m 5 http://flag-named.test/flag-named");
     expect(r.stdout).toMatch(/^198\.1[89]\.\d+\.\d+\s+flag-named\.test/m);
     expect(r.stdout).toContain("ok\n");
     const c = await ep.waitFor((x) => x.firstBytes.toString().includes("/flag-named"));
@@ -144,12 +144,12 @@ describe.skipIf(!linux)("network flags", () => {
   }, 30_000);
 
   test("--dns refuse: names are refused", async () => {
-    const flags = endpointFlags().map((f) => (f === "synthetic" ? "refuse" : f));
+    const flags = proxyFlags().map((f) => (f === "synthetic" ? "refuse" : f));
     const r = await run(flags, "getent hosts flag-refused.test; echo rc=$?");
     expect(r.stdout).toContain("rc=2");
   }, 30_000);
 
-  test("--network none: nothing is reachable, the endpoint included", async () => {
+  test("--network none: nothing is reachable, the proxy included", async () => {
     const r = await run(
       ["--network", "none", "--require", "best-effort"],
       `curl -s -m 3 http://127.0.0.1:${port}/flag-none; echo rc=$?; curl -s -m 3 http://203.0.113.23/; echo rc=$?`,
@@ -158,12 +158,12 @@ describe.skipIf(!linux)("network flags", () => {
     expect(r.stdout).not.toContain("rc=0");
   }, 30_000);
 
-  test("--endpoint with a Unix socket path receives redirected connections", async () => {
-    const path = join(work, "flag-endpoint.sock");
-    const uep = await startReferenceEndpoint({ listen: { unix: path }, reply });
+  test("--proxy with a Unix socket path receives redirected connections", async () => {
+    const path = join(work, "flag-proxy.sock");
+    const uep = await startReferenceProxy({ listen: { unix: path }, reply });
     chmodSync(path, 0o777);
     try {
-      const r = await run(endpointFlags(path), "curl -s -m 5 http://203.0.113.24:8082/flag-unix-ep");
+      const r = await run(proxyFlags(path), "curl -s -m 5 http://203.0.113.24:8082/flag-unix-ep");
       expect(r.stdout).toBe("ok\n");
       const c = await uep.waitFor((x) => x.firstBytes.toString().includes("/flag-unix-ep"));
       expect(c.header?.destination).toEqual({ address: "203.0.113.24", port: 8082 });
@@ -186,7 +186,7 @@ describe.skipIf(!linux)("network flags", () => {
     try {
       const py = (p: string) =>
         `python3 -c "import socket;s=socket.socket(socket.AF_UNIX);s.connect('${p}');print('connected ${p}')" 2>&1 | tail -1`;
-      const r = await run([...endpointFlags(), "--unix-socket", listed], `${py(other)}; ${py(listed)}`);
+      const r = await run([...proxyFlags(), "--unix-socket", listed], `${py(other)}; ${py(listed)}`);
       expect(r.stdout).toContain(`connected ${listed}`);
       expect(r.stdout).not.toContain(`connected ${other}`);
       expect(accepted).toBe(0);
@@ -200,10 +200,10 @@ describe.skipIf(!linux)("network flags", () => {
   test.skipIf(!has("python3"))("--allow-loopback-listen: the sandbox may serve on loopback", async () => {
     const listenPort = 20000 + ((process.pid + 7) % 20000);
     const script = `python3 -m http.server --bind 127.0.0.1 ${listenPort} >/dev/null 2>&1 & sleep 1; curl -s -m 3 http://127.0.0.1:${listenPort}/ | grep -q 'Directory listing' && echo served || echo not-served; kill $! 2>/dev/null; wait`;
-    const on = await run([...endpointFlags(), "--allow-loopback-listen"], script);
+    const on = await run([...proxyFlags(), "--allow-loopback-listen"], script);
     expect(on.stdout.trim()).toBe("served");
     if (mechanism === "seccomp-handler") {
-      const off = await run(endpointFlags(), script);
+      const off = await run(proxyFlags(), script);
       expect(off.stdout.trim()).toBe("not-served");
     }
   }, 30_000);
@@ -232,11 +232,11 @@ describe.skipIf(!linux)("require flag", () => {
 
   test("the flags are checked like the policy and name the flag", () => {
     const cases: [string[], string][] = [
-      [["--endpoint", `127.0.0.1:${port}`], "agent-jail: --endpoint: needs --network endpoints"],
-      [["--network", "endpoints", "--endpoint", `127.0.0.1:${port}`], "agent-jail: --network endpoints: needs --dns"],
-      [["--network", "endpoints", "--endpoint", "10.0.0.1:80", "--dns", "refuse"], "agent-jail: --endpoint: must be"],
-      [["--network", "everything"], "agent-jail: --network: must be open, none or endpoints"],
-      [["--network", "none", "--unix-socket", "/tmp/x.sock"], "agent-jail: --unix-socket: needs --network endpoints"],
+      [["--proxy", `127.0.0.1:${port}`], "agent-jail: --proxy: needs --network proxy"],
+      [["--network", "proxy", "--proxy", `127.0.0.1:${port}`], "agent-jail: --network proxy: needs --dns"],
+      [["--network", "proxy", "--proxy", "10.0.0.1:80", "--dns", "refuse"], "agent-jail: --proxy: must be"],
+      [["--network", "everything"], "agent-jail: --network: must be open, none or proxy"],
+      [["--network", "none", "--unix-socket", "/tmp/x.sock"], "agent-jail: --unix-socket: needs --network proxy"],
       [["--require", "all", "--rw", "relative"], "agent-jail: --rw: every path must be absolute"],
       [["--policy-fd", "0", "--network", "none"], "--policy-fd replaces"],
     ];

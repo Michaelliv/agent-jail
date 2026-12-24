@@ -3,7 +3,7 @@
 //! The child enters new user, network and mount namespaces before it applies
 //! the file rules. Inside there is only loopback. It then sets up, while it
 //! still holds capabilities in the new namespaces (they drop at exec):
-//!   - listeners inside the namespace: one at the endpoint's own address
+//!   - listeners inside the namespace: one at the proxy's own address
 //!     (programs that use proxy settings connect there), one redirect
 //!     listener per IP version, and a resolver on 127.0.0.1:53 (UDP and TCP);
 //!   - with `redirect`: a default route through loopback and an nftables
@@ -14,7 +14,7 @@
 //!     "nameserver 127.0.0.1".
 //! It hands the listeners to the launcher's parent process, the relay, which
 //! stays in the host's network: for each connection it connects to the
-//! endpoint, writes the PROXY v2 header (the original destination from
+//! proxy, writes the PROXY v2 header (the original destination from
 //! SO_ORIGINAL_DST, and the name of a synthetic address) and joins the two
 //! sockets with splice(2), so the bytes never enter user space.
 
@@ -103,7 +103,7 @@ fn writeFile(path: [*:0]const u8, contents: []const u8) !void {
 
 // ── child side ──────────────────────────────────────────────────────
 
-pub const Role = enum(u8) { redirect = 1, endpoint = 2, dns_udp = 3, dns_tcp = 4 };
+pub const Role = enum(u8) { redirect = 1, proxy = 2, dns_udp = 3, dns_tcp = 4 };
 
 pub const max_listeners = 6;
 
@@ -138,12 +138,12 @@ pub fn setupChild(cfg: ChildConfig) Error!Listeners {
     }
     try bringUpLoopback();
     var l: Listeners = .{};
-    const e: ?policy.Endpoints = if (cfg.network == .endpoints) cfg.network.endpoints else null;
+    const e: ?policy.Proxy = if (cfg.network == .proxy) cfg.network.proxy else null;
     if (e) |ep| {
-        if (ep.endpoint == .tcp) {
-            const t = ep.endpoint.tcp;
+        if (ep.proxy == .tcp) {
+            const t = ep.proxy.tcp;
             const ip: netaddr.Ip = if (t.isIpv6()) .{ .v6 = true, .bytes = [_]u8{0} ** 15 ++ [_]u8{1}, .port = t.port } else netaddr.Ip.v4(127, 0, 0, 1, t.port);
-            l.add(try listenOn(ip, linux.SOCK.STREAM), .endpoint);
+            l.add(try listenOn(ip, linux.SOCK.STREAM), .proxy);
         }
         if (cfg.redirect) {
             const r4 = try listenOn(netaddr.Ip.v4(127, 0, 0, 1, 0), linux.SOCK.STREAM);
@@ -506,8 +506,8 @@ fn exprCmp(m: *Msg, op: u32, value: []const u8) void {
 // ── relay ───────────────────────────────────────────────────────────
 
 pub const RelayConfig = struct {
-    endpoint_tcp: ?netaddr.Ip = null,
-    endpoint_unix: ?[]const u8 = null,
+    proxy_tcp: ?netaddr.Ip = null,
+    proxy_unix: ?[]const u8 = null,
 };
 
 /// One direction of a joined pair: src -> pipe -> dst.
@@ -620,7 +620,7 @@ pub const Relay = struct {
                 if (pfds[li].revents & linux.POLL.IN == 0) continue;
                 switch (self.listeners.roles[li]) {
                     .redirect => self.acceptRelay(fd, true),
-                    .endpoint => self.acceptRelay(fd, false),
+                    .proxy => self.acceptRelay(fd, false),
                     .dns_udp => self.serveDnsUdp(fd),
                     .dns_tcp => self.acceptDnsTcp(fd),
                 }
@@ -636,7 +636,7 @@ pub const Relay = struct {
             _ = linux.close(inner);
             return;
         }
-        const outer = self.connectEndpoint();
+        const outer = self.connectProxy();
         if (outer < 0) {
             _ = linux.close(inner);
             return;
@@ -663,8 +663,8 @@ pub const Relay = struct {
         };
     }
 
-    fn connectEndpoint(self: *Relay) i32 {
-        if (self.cfg.endpoint_tcp) |ep| {
+    fn connectProxy(self: *Relay) i32 {
+        if (self.cfg.proxy_tcp) |ep| {
             const family: u32 = if (ep.v6) linux.AF.INET6 else linux.AF.INET;
             const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
             if (linux.errno(rc) != .SUCCESS) return -1;
@@ -677,7 +677,7 @@ pub const Relay = struct {
             }
             return s;
         }
-        const path = self.cfg.endpoint_unix orelse return -1;
+        const path = self.cfg.proxy_unix orelse return -1;
         const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
         if (linux.errno(rc) != .SUCCESS) return -1;
         const s: i32 = @intCast(rc);

@@ -1,5 +1,5 @@
 // The TypeScript API against the real launcher (zig-out/bin/agent-jail or AGENT_JAIL_BIN): probe, report, spawn,
-// the policy descriptor, stdio, and the PROXY header encoder and parser the reference endpoint uses.
+// the policy descriptor, stdio, and the PROXY header encoder and parser the reference proxy uses.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawn as spawnChild } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

@@ -41,7 +41,7 @@ const policy: JailPolicy = {
     listOnly: ["/"],               // directories that may be listed, not read through
     hidden: [`${workspace}/.secrets`], // denied even inside a granted tree
   },
-  network: { mode: "open" },       // or { mode: "none" }, or endpoints (below)
+  network: { mode: "open" },       // or { mode: "none" }, or proxy (below)
   identity: { uid: 1001, gid: 1001 }, // needs root; otherwise reported in notEnforced
   require: "all",                  // or "best-effort"
 };
@@ -119,7 +119,7 @@ hostReport();  // what the host offers: Landlock ABI, user, PID and network name
 
 `probe` runs `agent-jail --probe` once per policy shape (whether there are
 file rules, whether hidden paths lie inside granted ones, the network
-settings other than the endpoint and Unix sockets, whether an identity is
+settings other than the proxy and Unix sockets, whether an identity is
 set, `require`) and returns which mechanism enforces each limit (`files`, `network`),
 whether other destinations are redirected (`redirects`), and one line per
 limit that was asked for and is not enforced (`notEnforced`). `spawn` calls
@@ -130,12 +130,12 @@ it first.
 - `{ mode: "open" }`: no limit.
 - `{ mode: "none" }`: no connection at all (under the network namespace,
   Unix socket connections stay open, which `notEnforced` reports).
-- `{ mode: "endpoints", endpoint, redirect, dns, unixSockets?, allowLoopbackListen? }`:
-  the processes reach only `endpoint`, a listener the caller owns
+- `{ mode: "proxy", proxy, redirect, dns, unixSockets?, allowLoopbackListen? }`:
+  the processes reach only `proxy`, a listener the caller owns
   (`{ tcp: { host: "127.0.0.1" | "::1", port } }` or `{ unix: path }`),
-  and the listed Unix sockets.
+  and the listed Unix sockets. agent-jail does not proxy anything itself; the caller runs the listener.
   - `redirect: true`: TCP connections to any other destination arrive at
-    the endpoint with a PROXY protocol v2 header carrying the original
+    the proxy with a PROXY protocol v2 header carrying the original
     destination (Linux; under the network namespace where the kernel
     takes the nftables redirect); otherwise they are refused.
   - `dns: "synthetic"`: name lookups get addresses from 198.18.0.0/15
@@ -153,15 +153,15 @@ Refused connections reach `onRefused` as
 ## agent-jail/testing
 
 ```ts
-import { startReferenceEndpoint } from "agent-jail/testing";
+import { startReferenceProxy } from "agent-jail/testing";
 
-const ep = await startReferenceEndpoint({ forward: true, allow: (t) => t.host === "127.0.0.1" });
-const policy = { /* ... */ network: { mode: "endpoints", endpoint: ep.endpoint, redirect: true, dns: "synthetic" } };
+const ep = await startReferenceProxy({ forward: true, allow: (t) => t.host === "127.0.0.1" });
+const policy = { /* ... */ network: { mode: "proxy", proxy: ep.proxy, redirect: true, dns: "synthetic" } };
 // ep.connections: each connection with its PROXY header, the proxy request of programs that use proxy settings,
 // and the first bytes; ep.waitFor(predicate) resolves with the first match.
 ```
 
-A reference endpoint for tests and local development: it records each
+A reference proxy for tests and local development: it records each
 connection and, with `forward`, connects it to the original destination
 (a name from the header, a CONNECT request or an absolute URL). It also
 exports `parseProxyHeader` and `encodeProxyHeader`.
@@ -192,17 +192,17 @@ descriptor N as JSON lines.
 
 | Flag | Policy field |
 |---|---|
-| `--network open\|none\|endpoints` | `network.mode` (default `open`) |
-| `--endpoint 127.0.0.1:PORT\|[::1]:PORT\|PATH` | `network.endpoint`: `{ tcp }`, or `{ unix }` for an absolute path |
+| `--network open\|none\|proxy` | `network.mode` (default `open`) |
+| `--proxy 127.0.0.1:PORT\|[::1]:PORT\|PATH` | `network.proxy`: `{ tcp }`, or `{ unix }` for an absolute path |
 | `--redirect` | `network.redirect: true` |
-| `--dns synthetic\|refuse` | `network.dns` (required with `endpoints`) |
+| `--dns synthetic\|refuse` | `network.dns` (required with `proxy`) |
 | `--unix-socket PATH` (repeatable) | `network.unixSockets` |
 | `--allow-loopback-listen` | `network.allowLoopbackListen: true` |
 | `--require all\|best-effort` | `require` (default `all`; `--best-effort` is `best-effort`) |
 
 ```sh
 npx agent-jail --system-ro --rw /tmp/work --list / \
-  --network endpoints --endpoint 127.0.0.1:8080 --redirect --dns synthetic -- curl http://example.com/
+  --network proxy --proxy 127.0.0.1:8080 --redirect --dns synthetic -- curl http://example.com/
 npx agent-jail --probe --network none   # which mechanism enforces each limit here
 ```
 

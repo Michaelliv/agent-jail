@@ -1,7 +1,7 @@
-// The reference endpoint: it records PROXY headers and proxy requests, and forwards both to local servers.
+// The reference proxy: it records PROXY headers and proxy requests, and forwards both to local servers.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer, type Server, connect as netConnect } from "node:net";
-import { type ReferenceEndpoint, encodeProxyHeader, startReferenceEndpoint } from "../src/testing.ts";
+import { type ReferenceProxy, encodeProxyHeader, startReferenceProxy } from "../src/testing.ts";
 
 let echo: Server;
 let echoPort = 0;
@@ -18,9 +18,9 @@ beforeAll(async () => {
 });
 afterAll(() => echo.close());
 
-function talk(ep: ReferenceEndpoint, payload: Buffer, until: (s: string) => boolean): Promise<string> {
-  if (!("tcp" in ep.endpoint)) throw new Error("tcp endpoint expected");
-  const sock = netConnect(ep.endpoint.tcp.port, ep.endpoint.tcp.host);
+function talk(ep: ReferenceProxy, payload: Buffer, until: (s: string) => boolean): Promise<string> {
+  if (!("tcp" in ep.proxy)) throw new Error("tcp proxy expected");
+  const sock = netConnect(ep.proxy.tcp.port, ep.proxy.tcp.host);
   return new Promise((resolve, reject) => {
     let got = "";
     sock.on("data", (d) => {
@@ -36,9 +36,9 @@ function talk(ep: ReferenceEndpoint, payload: Buffer, until: (s: string) => bool
   });
 }
 
-describe("reference endpoint", () => {
+describe("reference proxy", () => {
   test("records a redirected connection and forwards it to the name's address", async () => {
-    const ep = await startReferenceEndpoint({ forward: true, resolve: (n) => (n === "echo.test" ? "127.0.0.1" : undefined) });
+    const ep = await startReferenceProxy({ forward: true, resolve: (n) => (n === "echo.test" ? "127.0.0.1" : undefined) });
     try {
       const header = encodeProxyHeader({ source: { address: "127.0.0.1", port: 5 }, destination: { address: "198.18.0.9", port: echoPort }, authority: "echo.test", pid: 77 });
       const got = await talk(ep, Buffer.concat([header, Buffer.from("ping")]), (s) => s.includes("ping"));
@@ -53,7 +53,7 @@ describe("reference endpoint", () => {
   });
 
   test("forwards CONNECT and absolute-form requests of programs that use proxy settings", async () => {
-    const ep = await startReferenceEndpoint({ forward: true });
+    const ep = await startReferenceProxy({ forward: true });
     try {
       const tunnel = await talk(ep, Buffer.from(`CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\nHost: x\r\n\r\nhello`), (s) => s.includes("echo:hello"));
       expect(tunnel).toBe("HTTP/1.1 200 Connection Established\r\n\r\necho:hello");
@@ -66,7 +66,7 @@ describe("reference endpoint", () => {
   });
 
   test("without forward it records and replies", async () => {
-    const ep = await startReferenceEndpoint({ reply: "ok\n" });
+    const ep = await startReferenceProxy({ reply: "ok\n" });
     try {
       const header = encodeProxyHeader({ source: { address: "127.0.0.1", port: 5 }, destination: { address: "10.1.2.3", port: 5432 } });
       const got = await talk(ep, Buffer.concat([header, Buffer.from("x")]), () => false);

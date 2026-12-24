@@ -49,7 +49,7 @@ Plus one shorthand, a directory-listing grant and some operational knobs:
 | `--uid N` | Drop to uid `N` before exec. Needs root. Each `--rw` path is handed to `N` at mode 0700, except a world-writable one (`/dev/null`, `/tmp`): `N` can already write it and other users share it, so it keeps its owner and mode. |
 | `--gid N` | Drop to gid `N` (defaults to `--uid`). |
 | `--cwd PATH` | Working directory for the child. |
-| `--unix-socket PATH` | Restrict outbound Unix socket connections to the listed existing paths. Repeatable. Enforced on macOS; other hosts refuse in strict mode or warn under `--best-effort`. No flag means no socket restriction. With `--network endpoints`, a further socket the sandbox may connect to (below). |
+| `--unix-socket PATH` | Restrict outbound Unix socket connections to the listed existing paths. Repeatable. Enforced on macOS; other hosts refuse in strict mode or warn under `--best-effort`. No flag means no socket restriction. With `--network proxy`, a further socket the sandbox may connect to (below). |
 | `--best-effort` | Don't fail when a requested protection can't be delivered. Warn once on stderr and continue with whatever backend(s) do apply. Without this flag, missing capabilities are fatal. |
 | `--policy-fd N` | Read a policy as JSON from descriptor `N` (to end of file, at most 1 MiB) in place of the path, identity, socket, network and require flags and `--best-effort`; passing both exits with status 2. See "Policy, probe and the TypeScript API". |
 | `--refused-fd N` | Write one JSON line per refused connection to descriptor `N`, with `--policy-fd` or the network flags (seccomp handler only). |
@@ -66,17 +66,17 @@ work as with `--policy-fd`.
 
 | Flag | Meaning |
 |---|---|
-| `--network MODE` | `open` (default), `none` (no connection at all) or `endpoints`. |
-| `--endpoint ADDR` | With `endpoints`, required: the only destination, a listener the caller owns: `127.0.0.1:PORT`, `[::1]:PORT` or an absolute Unix socket path. |
-| `--dns MODE` | With `endpoints`, required: `synthetic` (names get addresses from 198.18.0.0/15 whose names travel in the PROXY header; Linux) or `refuse`. |
-| `--redirect` | With `endpoints`: TCP connections to other destinations arrive at the endpoint with a PROXY protocol v2 header carrying the original destination (Linux); without it they are refused. |
-| `--unix-socket PATH` | With `endpoints`: a further Unix socket the sandbox may connect to. Repeatable. |
-| `--allow-loopback-listen` | With `endpoints`: the sandbox may listen on loopback. |
+| `--network MODE` | `open` (default), `none` (no connection at all) or `proxy`. agent-jail does not proxy anything itself; the caller runs the listener. |
+| `--proxy ADDR` | With `proxy`, required: the only destination, a listener the caller owns: `127.0.0.1:PORT`, `[::1]:PORT` or an absolute Unix socket path. |
+| `--dns MODE` | With `proxy`, required: `synthetic` (names get addresses from 198.18.0.0/15 whose names travel in the PROXY header; Linux) or `refuse`. |
+| `--redirect` | With `proxy`: TCP connections to other destinations arrive at the proxy with a PROXY protocol v2 header carrying the original destination (Linux); without it they are refused. |
+| `--unix-socket PATH` | With `proxy`: a further Unix socket the sandbox may connect to. Repeatable. |
+| `--allow-loopback-listen` | With `proxy`: the sandbox may listen on loopback. |
 | `--require LEVEL` | `all` (default): a limit no mechanism enforces stops the spawn; `best-effort`: one warning line per such limit. `--best-effort` is `--require best-effort`. |
 
 ```
 agent-jail --system-ro --rw /data/workspace --list / \
-  --network endpoints --endpoint 127.0.0.1:8080 --redirect --dns synthetic \
+  --network proxy --proxy 127.0.0.1:8080 --redirect --dns synthetic \
   --refused-fd 3 -- /app/agent 3>refused.jsonl
 ```
 
@@ -159,7 +159,7 @@ const policy = {
     readWrite: [workspace, "/dev/null"],
     listOnly: ["/"],
   },
-  network: { mode: "open" },            // or "none", or "endpoints" (below)
+  network: { mode: "open" },            // or "none", or "proxy" (below)
   identity: { uid: 1001, gid: 1001 },   // needs root; otherwise reported in notEnforced
   require: "all",                       // or "best-effort"
 };
@@ -188,11 +188,11 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   0700), existing `hidden` paths are set to mode 0700 on the host where
   the caller may change them, and a `readOnly` path that does not exist
   stops the launch unless `require` is `"best-effort"`.
-- With `network: { mode: "endpoints", endpoint, redirect, dns }`, the
-  processes reach only `endpoint` (a loopback port or a Unix socket), the
+- With `network: { mode: "proxy", proxy, redirect, dns }`, the
+  processes reach only `proxy` (a loopback port or a Unix socket), the
   Unix sockets listed in `unixSockets`, and with `allowLoopbackListen`
   their own loopback listeners. With `redirect: true` (Linux), other TCP
-  connections arrive at the endpoint with a PROXY protocol v2 header that
+  connections arrive at the proxy with a PROXY protocol v2 header that
   carries the original destination and, for names agent-jail answered
   with a synthetic address (198.18.0.0/15, `dns: "synthetic"`), the name;
   otherwise they are refused.
@@ -229,7 +229,7 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   from `(allow default)`, so paths outside the policy stay readable.
   `notEnforced` reports that, so `require: "all"` refuses a policy with
   file rules there.
-- `agent-jail/testing` exports `startReferenceEndpoint`, a listener that
+- `agent-jail/testing` exports `startReferenceProxy`, a listener that
   records each connection with its header and can forward it to the
   original destination, for tests and local development.
 
@@ -240,9 +240,9 @@ package of the same version, or the repository's `zig-out/bin/agent-jail`.
 
 | Host | Mechanism | Redirect and names |
 |---|---|---|
-| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen`, IPv4/IPv6 datagram sockets and addressed datagrams go to the launcher, which stays outside the sandbox, reads the address once, connects itself and installs its socket over the caller's descriptor. Landlock adds the endpoint port rule (ABI 4+) and the signal and abstract-socket scopes (ABI 6+). | yes; the header also carries the process id (TLV `0xE0`); with `dns: "synthetic"` glibc gets `RES_OPTIONS=use-vc` |
+| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen`, IPv4/IPv6 datagram sockets and addressed datagrams go to the launcher, which stays outside the sandbox, reads the address once, connects itself and installs its socket over the caller's descriptor. Landlock adds the proxy port rule (ABI 4+) and the signal and abstract-socket scopes (ABI 6+). | yes; the header also carries the process id (TLV `0xE0`); with `dns: "synthetic"` glibc gets `RES_OPTIONS=use-vc` |
 | Linux with unprivileged user namespaces, where the handler is missing | **network namespace**: only loopback inside, an nftables redirect of other TCP to a relay that runs outside and joins the sockets with `splice`, with `dns: "synthetic"` a resolver on 127.0.0.1:53, and its own `resolv.conf` | yes where the kernel takes the nftables redirect (`namespaceRedirect` in the probe), else other destinations and names are refused (synthetic names reported in `notEnforced`); Unix socket connections are not limited (reported in `notEnforced`); loopback listeners are the namespace's own |
-| macOS | **Seatbelt**: refuses every network operation except the endpoint and the listed Unix sockets; with `allowLoopbackListen`, listening on and connecting to every loopback port (reported in `notEnforced`); refuses the name-lookup service, allows `trustd` | no: other destinations and names are refused |
+| macOS | **Seatbelt**: refuses every network operation except the proxy and the listed Unix sockets; with `allowLoopbackListen`, listening on and connecting to every loopback port (reported in `notEnforced`); refuses the name-lookup service, allows `trustd` | no: other destinations and names are refused |
 
 `AGENT_JAIL_NETWORK_MECHANISM=seccomp-handler` or `network-namespace`
 forces one Linux mechanism (for tests).
@@ -253,7 +253,7 @@ Refused attempts (seccomp handler only) reach `onRefused` as
 host sees it. If the handler or relay dies, the next connection fails; it
 never connects directly. Known limits of
 the seccomp handler: datagrams to pathname Unix sockets through
-`sendmsg` are not checked; a redirected socket reports the endpoint as its
+`sendmsg` are not checked; a redirected socket reports the proxy as its
 peer (`getpeername`) and loses socket options set before `connect`. A
 process that outlives the launcher (only possible after a SIGKILL to the
 launcher on a host without the PID namespace) can no longer connect.
@@ -265,7 +265,7 @@ isolation (Linux) and, through a policy, network limits. It explicitly
 does NOT:
 
 - Filter the network by destination: a limited network (`--policy-fd` or
-  the network flags, above) reaches only one endpoint the caller owns,
+  the network flags, above) reaches only one proxy the caller owns,
   which decides what to do with redirected connections
 - Limit resources (use cgroups or ulimit)
 - Filter system calls beyond the network filter of the seccomp handler
@@ -355,7 +355,7 @@ sudo ./tests/probe.sh
 
 CI runs on pushes to `main` and on pull requests: the Zig unit tests,
 `unix-socket.py`, `integration.sh`, `probe.sh`, `security.sh`, `harder.sh`,
-`edge.sh` and the TypeScript API and reference endpoint tests on macOS and
+`edge.sh` and the TypeScript API and reference proxy tests on macOS and
 Linux; `landlock.sh` and `pidns.sh` on Linux, `darwin.sh` on macOS;
 `security.sh`, `harder.sh` and `probe.sh` as root on Linux; the four Linux
 setups in a separate Linux job; and the cross-compile of the four targets.

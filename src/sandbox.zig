@@ -230,14 +230,14 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     const use_namespace = builtin.os.tag == .linux and report.network == .@"network-namespace";
     var ctl: [2]i32 = .{ -1, -1 };
     if (builtin.os.tag == .linux and args.network.limited()) {
-        // Landlock as a second layer: TCP connect only to the endpoint's
+        // Landlock as a second layer: TCP connect only to the proxy's
         // port, no TCP bind (the handler binds), and the abstract-socket and
         // signal scopes, so the sandbox cannot signal the handler.
         extra.scoped = landlock.SCOPE.ABSTRACT_UNIX_SOCKET | landlock.SCOPE.SIGNAL;
         if (report.landlock_port_rule) {
-            const e: ?policy.Endpoints = if (args.network == .endpoints) args.network.endpoints else null;
-            if (e != null and e.?.endpoint == .tcp) {
-                ports_buf[0] = e.?.endpoint.tcp.port;
+            const e: ?policy.Proxy = if (args.network == .proxy) args.network.proxy else null;
+            if (e != null and e.?.proxy == .tcp) {
+                ports_buf[0] = e.?.proxy.tcp.port;
                 extra.connect_ports = ports_buf[0..1];
             } else {
                 extra.connect_ports = ports_buf[0..0];
@@ -247,7 +247,7 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
             if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET | std.os.linux.SOCK.CLOEXEC, 0, &ctl)) != .SUCCESS)
                 return error.Unexpected;
             extra.ctl = ctl[1];
-            extra.use_vc = args.network == .endpoints and args.network.endpoints.dns == .synthetic;
+            extra.use_vc = args.network == .proxy and args.network.proxy.dns == .synthetic;
         }
         if (use_namespace) {
             if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET | std.os.linux.SOCK.CLOEXEC, 0, &ctl)) != .SUCCESS)
@@ -269,7 +269,7 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    if (args.network == .endpoints) extra.unix_sockets = try reachableSockets(arena, args.network.endpoints);
+    if (args.network == .proxy) extra.unix_sockets = try reachableSockets(arena, args.network.proxy);
 
     // Build argv. For sandbox-exec, prepend ["sandbox-exec", "-p", profile]
     // so the spawn target becomes sandbox-exec itself, which then re-execs
@@ -351,7 +351,7 @@ fn waitChild(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, pid: std.c.pid
         if (listeners.len > 0) {
             _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
             const hc = handler.Config.fromNetwork(args.network, null, false);
-            var relay = netns.Relay.init(gpa, .{ .endpoint_tcp = hc.endpoint_tcp, .endpoint_unix = hc.endpoint_unix }, listeners);
+            var relay = netns.Relay.init(gpa, .{ .proxy_tcp = hc.proxy_tcp, .proxy_unix = hc.proxy_unix }, listeners);
             defer relay.deinit();
             return @bitCast(relay.run(pid));
         }
@@ -415,12 +415,12 @@ fn killChildren(path: [*:0]const u8) usize {
 }
 
 /// The Unix sockets the sandbox connects to by path: a Unix socket
-/// endpoint, then `unixSockets`. The mount namespace keeps each of them
+/// proxy, then `unixSockets`. The mount namespace keeps each of them
 /// (the socket alone, not its directory) in the sandbox's root.
-fn reachableSockets(arena: std.mem.Allocator, e: policy.Endpoints) Error![]const []const u8 {
-    if (e.endpoint != .unix) return e.unix_sockets;
+fn reachableSockets(arena: std.mem.Allocator, e: policy.Proxy) Error![]const []const u8 {
+    if (e.proxy != .unix) return e.unix_sockets;
     const out = arena.alloc([]const u8, 1 + e.unix_sockets.len) catch return error.OutOfMemory;
-    out[0] = e.endpoint.unix;
+    out[0] = e.proxy.unix;
     @memcpy(out[1..], e.unix_sockets);
     return out;
 }
@@ -429,8 +429,8 @@ fn seatbeltNetwork(n: policy.Network) ?darwin.Network {
     return switch (n) {
         .open => null,
         .none => .{},
-        .endpoints => |e| .{
-            .endpoint_port = if (e.endpoint == .tcp) e.endpoint.tcp.port else null,
+        .proxy => |e| .{
+            .proxy_port = if (e.proxy == .tcp) e.proxy.tcp.port else null,
             .allow_listen = e.allow_loopback_listen,
         },
     };
@@ -1190,7 +1190,7 @@ test "network flags render the Seatbelt profile of the same policy" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const endpoint = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "endpoints", "--endpoint", "127.0.0.1:8790", "--dns", "refuse", "--redirect", "--", "true" });
+    const proxy = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:8790", "--dns", "refuse", "--redirect", "--", "true" });
     try std.testing.expectEqualStrings(
         \\(version 1)
         \\(allow default)
@@ -1199,13 +1199,13 @@ test "network flags render the Seatbelt profile of the same policy" {
         \\(deny mach-lookup (global-name "com.apple.dnssd.service"))
         \\(allow mach-lookup (global-name "com.apple.trustd.agent"))
         \\
-    , endpoint);
+    , proxy);
 
-    const listen = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "endpoints", "--endpoint", "[::1]:9", "--dns", "synthetic", "--allow-loopback-listen", "--", "true" });
+    const listen = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "proxy", "--proxy", "[::1]:9", "--dns", "synthetic", "--allow-loopback-listen", "--", "true" });
     try std.testing.expect(std.mem.indexOf(u8, listen, "(allow network-bind network-inbound (local ip \"localhost:*\"))\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, listen, "(allow network-outbound (remote tcp \"localhost:9\"))\n") != null);
 
-    const unix = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "endpoints", "--endpoint", "/tmp/ep.sock", "--dns", "refuse", "--", "true" });
+    const unix = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "proxy", "--proxy", "/tmp/ep.sock", "--dns", "refuse", "--", "true" });
     try std.testing.expect(std.mem.indexOf(u8, unix, "(deny network*)\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, unix, "remote tcp") == null);
 

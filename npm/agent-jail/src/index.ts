@@ -41,13 +41,13 @@ export interface JailPolicy {
     | { mode: "open" }
     | { mode: "none" }
     | {
-        mode: "endpoints";
+        mode: "proxy";
         /** The one listener the processes may reach, owned by the caller: a loopback address and port, or a Unix
          *  socket path. */
-        endpoint: { tcp: { host: "127.0.0.1" | "::1"; port: number } } | { unix: string };
+        proxy: { tcp: { host: "127.0.0.1" | "::1"; port: number } } | { unix: string };
         /** Other Unix socket paths that may be connected. */
         unixSockets?: string[];
-        /** Send TCP connections to any other destination to the endpoint, with a PROXY protocol v2 header that
+        /** Send TCP connections to any other destination to the proxy, with a PROXY protocol v2 header that
          *  carries the original destination, where the mechanism can; otherwise refuse them. */
         redirect: boolean;
         /** Name lookups: answered by agent-jail with synthetic addresses whose names travel in the PROXY header,
@@ -205,7 +205,7 @@ function shapeKey(policy: JailPolicy): string {
   const hasFiles = f.readOnly.length + f.readWrite.length + (f.listOnly?.length ?? 0) + (f.hidden?.length ?? 0) > 0;
   const n = policy.network;
   const net =
-    n.mode === "endpoints"
+    n.mode === "proxy"
       ? { mode: n.mode, redirect: n.redirect, dns: n.dns, listen: n.allowLoopbackListen ?? false }
       : { mode: n.mode };
   return JSON.stringify({ hasFiles, hidden: hiddenUnderGrants(f), net, identity: policy.identity !== undefined, require: policy.require });
@@ -226,7 +226,7 @@ function probePolicy(policy: JailPolicy): JailPolicy {
         : { readOnly: hasFiles ? ["/"] : [], readWrite: [] };
   return {
     files,
-    network: n.mode === "endpoints" ? { ...n, unixSockets: [] } : n,
+    network: n.mode === "proxy" ? { ...n, unixSockets: [] } : n,
     ...(policy.identity ? { identity: policy.identity } : {}),
     require: policy.require,
   };
