@@ -128,17 +128,34 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   original destination, for tests and local development.
 
 The launcher binary is found through `AGENT_JAIL_BIN`, the platform
-package, or the repository's `zig-out/bin/agent-jail`.
+package of the same version, or the repository's `zig-out/bin/agent-jail`.
+
+### How the network limit is enforced
+
+| Host | Mechanism | Redirect and names |
+|---|---|---|
+| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen` and addressed datagrams go to the launcher's parent process, which reads the address once, connects itself and installs its socket over the caller's descriptor. Landlock adds the endpoint port rule and the signal and abstract-socket scopes. | yes; the header also carries the process id (TLV `0xE0`); glibc gets `RES_OPTIONS=use-vc` |
+| Linux with unprivileged user namespaces, where the handler is missing | **network namespace**: only loopback inside, an nftables redirect of other TCP to a relay that runs outside and joins the sockets with `splice`, a resolver on 127.0.0.1:53 and its own `resolv.conf` | yes; Unix socket connections are not limited (reported in `notEnforced`) |
+| macOS | **Seatbelt**: refuses every network operation except the endpoint, the listed Unix sockets and loopback listening when asked; refuses the name-lookup service, allows `trustd` | no: other destinations and names are refused |
+
+Refused attempts (seccomp handler) reach `onRefused` as
+`{protocol, address, port, pid, at}`. If the handler or relay dies,
+the next connection fails; it never connects directly. Known limits of
+the seccomp handler: datagrams to pathname Unix sockets through
+`sendmsg` are not checked; a redirected socket reports the endpoint as its
+peer (`getpeername`) and loses socket options set before `connect`; a
+process left running after the launcher exits can no longer connect.
 
 ## What it doesn't do
 
 agent-jail covers filesystem isolation (everywhere) and process-tree
 isolation (Linux). It explicitly does NOT:
 
-- Isolate general networking (use iptables, nftables, or `unshare -n`);
-  the macOS Unix socket connection allowlist above is the limited exception
+- Limit the network under the flag form: networking is limited only
+  through a policy (`--policy-fd`, above); the macOS Unix socket
+  connection allowlist is the flag-form exception
 - Limit resources (use cgroups or ulimit)
-- Filter syscalls (use seccomp)
+- Filter system calls beyond the network filter of the seccomp handler
 - Sanitize the environment (env vars pass through — sanitize before invoking)
 - Resolve users by name (pass numeric `--uid` / `--gid`)
 
@@ -195,6 +212,10 @@ python3 tests/unix-socket.py                 # real connections + fallback contr
                                             #   dotdot paths, stdin/stdout
                                             #   size, fork-bomb reaping,
                                             #   weird unicode, path-max, ...
+
+# Network limit: the four Linux setups back to back (direct, docker run
+# with no flags, docker run without Landlock, network namespace)
+./tests/run-linux-setups.sh
 
 # Root-only probes (prove the sandbox actually isolates):
 sudo ./tests/security.sh

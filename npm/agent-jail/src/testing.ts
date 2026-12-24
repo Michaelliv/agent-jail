@@ -28,7 +28,8 @@ export interface ReferenceEndpointOptions {
   /** The address to connect to for a host name (the header's authority, a CONNECT or URL host); undefined: the name
    *  itself. Tests map test names to local servers here, so no lookup leaves the machine. */
   resolve?: (name: string) => string | undefined;
-  /** Without `forward`: bytes written back once the header (or the first bytes) arrived; the connection then ends. */
+  /** Without `forward`: bytes written back once the first bytes after any header arrived (or 1 s passed); the
+   *  connection then ends. */
   reply?: string | Buffer;
 }
 
@@ -99,6 +100,8 @@ export async function startReferenceEndpoint(options: ReferenceEndpointOptions =
       }
       decided = true;
       socket.off("data", onData);
+      // Hold later bytes until the forward connection is ready to take them.
+      socket.pause();
       rec.firstBytes = Buffer.from(rest.subarray(0, 4096));
       rec.bytesFromClient = rest.length;
       connections.push(rec);
@@ -111,12 +114,28 @@ export async function startReferenceEndpoint(options: ReferenceEndpointOptions =
     });
   });
 
+  // Count later bytes and keep the first 4 KiB in `firstBytes`, telling waiters each time it grows.
+  const record = (rec: RecordedConnection, d: Buffer) => {
+    rec.bytesFromClient += d.length;
+    if (rec.firstBytes.length < 4096) {
+      rec.firstBytes = Buffer.concat([rec.firstBytes, d.subarray(0, 4096 - rec.firstBytes.length)]);
+      notify(rec);
+    }
+  };
+
   const handle = (socket: Socket, rec: RecordedConnection, rest: Buffer) => {
     if (!options.forward) {
+      const replyNow = () => {
+        if (options.reply !== undefined && !socket.writableEnded) socket.end(options.reply);
+      };
       socket.on("data", (d: Buffer) => {
-        rec.bytesFromClient += d.length;
+        record(rec, d);
+        replyNow();
       });
-      if (options.reply !== undefined) socket.end(options.reply);
+      socket.resume();
+      // A redirected connection's header arrives before the program's first bytes: reply once they come.
+      if (rest.length > 0) replyNow();
+      else setTimeout(replyNow, 1000).unref();
       return;
     }
     const resolveName = (name: string) => options.resolve?.(name) ?? name;
@@ -156,9 +175,7 @@ export async function startReferenceEndpoint(options: ReferenceEndpointOptions =
     upstream.on("connect", () => {
       if (connectReply) socket.write(connectReply);
       if (preface.length > 0) upstream.write(preface);
-      socket.on("data", (d: Buffer) => {
-        rec.bytesFromClient += d.length;
-      });
+      socket.on("data", (d: Buffer) => record(rec, d));
       socket.pipe(upstream);
       upstream.pipe(socket);
     });

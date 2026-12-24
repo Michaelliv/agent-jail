@@ -56,6 +56,15 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: ./tests/darwin.sh
 
+      - name: Install Bun 1.4.2
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: TypeScript API and reference endpoint tests
+        working-directory: npm/agent-jail
+        run: bun test test/api.test.ts test/endpoint.test.ts
+
       - name: security.sh (root) — Linux only
         if: matrix.os == 'ubuntu-latest'
         run: sudo AGENT_JAIL_BIN=./zig-out/bin/agent-jail ./tests/security.sh
@@ -67,6 +76,30 @@ jobs:
       - name: probe.sh (root) — Linux only
         if: matrix.os == 'ubuntu-latest'
         run: sudo AGENT_JAIL_BIN=./zig-out/bin/agent-jail PROBE_BIN=./zig-out/bin/probe ./tests/probe.sh
+
+  # The four Linux setups of the network tests (direct, docker run with no
+  # flags, docker run without Landlock, network namespace); each fails when
+  # the probe does not report its mechanism.
+  network-setups:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.16
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Install Bun 1.4.2
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Four Linux setups
+        run: ./tests/run-linux-setups.sh
 
   cross-compile:
     runs-on: ubuntu-latest

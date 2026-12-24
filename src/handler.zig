@@ -91,6 +91,10 @@ pub const Handler = struct {
     cfg: Config,
     names: dns.Table,
     bound_ports: std.AutoHashMapUnmanaged(u16, void) = .empty,
+    /// Inodes of the loopback TCP sockets the handler bound for the tree;
+    /// listen is allowed only on these (a bound socket is not yet listed in
+    /// /proc/net/tcp, and listen on an unbound socket would bind 0.0.0.0).
+    bound_inodes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     dns_conns: std.ArrayList(*DnsConn) = .empty,
     /// TCP listener on 127.0.0.1 for name queries over TCP, so the caller's
     /// socket stays a real TCP socket (resolvers read its addresses and set
@@ -120,6 +124,7 @@ pub const Handler = struct {
         }
         self.dns_conns.deinit(self.gpa);
         self.bound_ports.deinit(self.gpa);
+        self.bound_inodes.deinit(self.gpa);
         self.names.deinit();
         if (self.dns_listener >= 0) _ = linux.close(self.dns_listener);
     }
@@ -390,6 +395,7 @@ pub const Handler = struct {
                 if (s < 0) return self.fail(n.id, @enumFromInt(@as(u16, @intCast(-s))));
                 const port = boundPort(s);
                 self.bound_ports.put(self.gpa, port, {}) catch {};
+                if (fdInode(s)) |ino| self.bound_inodes.put(self.gpa, ino, {}) catch {};
                 self.installConnected(n, fd, s);
             },
             .datagram => switch (addr) {
@@ -408,7 +414,8 @@ pub const Handler = struct {
         const proto = sockProto(n.pid, fd, &proto_buf) orelse return self.fail(n.id, .BADF);
         if (classify(proto) != .tcp) return self.cont(n.id);
         if (!self.cfg.allow_listen) return self.fail(n.id, .ACCES);
-        if (!boundToLoopback(n.pid, fd)) return self.fail(n.id, .ACCES);
+        const ino = socketInode(n.pid, fd) orelse return self.fail(n.id, .BADF);
+        if (!self.bound_inodes.contains(ino)) return self.fail(n.id, .ACCES);
         self.cont(n.id);
     }
 
@@ -747,44 +754,10 @@ fn socketInode(tid: u32, fd: i32) ?u64 {
     return stx.ino;
 }
 
-/// The caller's TCP socket is bound to a loopback address (an entry with its
-/// inode in /proc/<tid>/net/tcp or tcp6 whose local address is loopback).
-fn boundToLoopback(tid: u32, fd: i32) bool {
-    const ino = socketInode(tid, fd) orelse return false;
-    for ([_][]const u8{ "tcp", "tcp6" }) |table| {
-        var pbuf: [64]u8 = undefined;
-        const path = procPath(&pbuf, "/proc/{d}/net/{s}", .{ tid, table }) orelse continue;
-        var it = ProcNetLines.open(path) orelse continue;
-        defer it.close();
-        while (it.next()) |line| {
-            var fields = std.mem.tokenizeScalar(u8, line, ' ');
-            _ = fields.next(); // sl
-            const local = fields.next() orelse continue;
-            var k: usize = 0;
-            while (k < 7) : (k += 1) _ = fields.next();
-            const inode_text = fields.next() orelse continue;
-            const inode = std.fmt.parseInt(u64, inode_text, 10) catch continue;
-            if (inode != ino) continue;
-            return hexAddrIsLoopback(local);
-        }
-    }
-    return false;
-}
-
-/// "0100007F:1F90" (IPv4) or 32 hex digits (IPv6), each 32-bit word printed
-/// in host byte order.
-fn hexAddrIsLoopback(local: []const u8) bool {
-    const colon = std.mem.indexOfScalar(u8, local, ':') orelse return false;
-    const hex = local[0..colon];
-    var ip: netaddr.Ip = .{ .v6 = hex.len == 32, .port = 0 };
-    const words = hex.len / 8;
-    if (words != 1 and words != 4) return false;
-    var w: usize = 0;
-    while (w < words) : (w += 1) {
-        const v = std.fmt.parseInt(u32, hex[w * 8 .. w * 8 + 8], 16) catch return false;
-        std.mem.writeInt(u32, ip.bytes[w * 4 ..][0..4], v, .little);
-    }
-    return ip.isLoopback();
+fn fdInode(fd: i32) ?u64 {
+    var stx: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &stx)) != .SUCCESS) return null;
+    return stx.ino;
 }
 
 /// Type of the caller's Unix socket from /proc/<tid>/net/unix
@@ -847,14 +820,6 @@ const ProcNetLines = struct {
         }
     }
 };
-
-test "loopback detection in /proc/net/tcp addresses" {
-    try std.testing.expect(hexAddrIsLoopback("0100007F:1F90"));
-    try std.testing.expect(!hexAddrIsLoopback("00000000:1F90"));
-    try std.testing.expect(hexAddrIsLoopback("00000000000000000000000001000000:0050"));
-    try std.testing.expect(hexAddrIsLoopback("0000000000000000FFFF00000100007F:0050"));
-    try std.testing.expect(!hexAddrIsLoopback("00000000000000000000000000000000:0050"));
-}
 
 test "protocol names classify sockets" {
     try std.testing.expectEqual(Kind.tcp, classify("TCPv6"));
