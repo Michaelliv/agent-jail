@@ -160,12 +160,10 @@ pub fn pickBackend(args: Args.Parsed) Backend {
     const wants_paths = args.rw.len > 0 or args.ro.len > 0 or
         args.hide.len > 0 or args.list.len > 0;
 
-    if (!wants_uid and !wants_paths and args.unix_sockets.len == 0) return .none;
-
-    // macOS: filesystem or socket rules select sandbox-exec. uid is layered
-    // separately in childSetup, so --uid + paths still works — the kernel
-    // sees both the SBPL profile and the dropped uid.
-    if (darwin.isAvailable() and (wants_paths or args.unix_sockets.len > 0)) return .sandbox_exec;
+    // macOS: filesystem, socket or network rules select sandbox-exec. uid is
+    // layered separately in childSetup, so --uid + paths still works — the
+    // kernel sees both the SBPL profile and the dropped uid.
+    if (darwin.isAvailable() and (wants_paths or args.unix_sockets.len > 0 or args.network.limited())) return .sandbox_exec;
 
     const ll_ok = builtin.os.tag == .linux and landlock.isAvailable();
 
@@ -229,6 +227,12 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     const use_handler = builtin.os.tag == .linux and report.network == .@"seccomp-handler";
     const use_namespace = builtin.os.tag == .linux and report.network == .@"network-namespace";
     var ctl: [2]i32 = .{ -1, -1 };
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const net = try handler.Config.fromNetwork(arena, args.network, args.refused_fd, report.addfd_send);
     if (builtin.os.tag == .linux and args.network.limited()) {
         // Landlock as a second layer: TCP connect only to the proxy's
         // port, no TCP bind (the handler binds), and the abstract-socket and
@@ -243,16 +247,13 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
                 extra.connect_ports = ports_buf[0..0];
             }
         }
-        if (use_handler) {
+        if (use_handler or use_namespace) {
             if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET | std.os.linux.SOCK.CLOEXEC, 0, &ctl)) != .SUCCESS)
                 return error.Unexpected;
             extra.ctl = ctl[1];
-            extra.use_vc = args.network == .proxy and args.network.proxy.dns == .synthetic;
         }
+        extra.use_vc = use_handler and net.dns_synthetic;
         if (use_namespace) {
-            if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET | std.os.linux.SOCK.CLOEXEC, 0, &ctl)) != .SUCCESS)
-                return error.Unexpected;
-            extra.ctl = ctl[1];
             extra.namespace = true;
             extra.in_user_namespace = plan.pid_isolation;
             extra.network = args.network;
@@ -264,12 +265,7 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     extra.hide_files = builtin.os.tag == .linux and report.files == .@"mount-namespace";
     extra.in_mount_namespace = plan.pid_isolation or use_namespace;
     if (args.uid != null) extra.identity = .{ .uid = ids.uid, .gid = ids.gid };
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    if (args.network == .proxy) extra.unix_sockets = try reachableSockets(arena, args.network.proxy);
+    extra.unix_sockets = try reachableSockets(arena, args.network);
 
     // Build argv. For sandbox-exec, prepend ["sandbox-exec", "-p", profile]
     // so the spawn target becomes sandbox-exec itself, which then re-execs
@@ -321,7 +317,7 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     _ = c.setpgid(pid, pid);
     signal_forward.install(-pid);
     defer signal_forward.uninstall();
-    const status = try waitChild(gpa, args, ids, pid, use_handler, use_namespace, ctl);
+    const status = try waitChild(gpa, args, ids, pid, report.network, net, ctl);
     endDescendants(pid);
     if (wifexited(status)) return @intCast(wexitstatus(status));
     if (wifsignaled(status)) return 128 + @as(u8, @intCast(wtermsig(status) & 0x7f));
@@ -331,27 +327,26 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
 /// Run the seccomp handler, the relay or a plain wait until the child `pid`
 /// exits; returns its wait status. Other children (orphans reparented to
 /// this subreaper) are reaped on the way.
-fn waitChild(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, pid: std.c.pid_t, use_handler: bool, use_namespace: bool, ctl: [2]i32) Error!c_int {
-    if (use_handler) {
+fn waitChild(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, pid: std.c.pid_t, mechanism: probe.NetworkMechanism, net: handler.Config, ctl: [2]i32) Error!c_int {
+    if (builtin.os.tag == .linux and mechanism == .@"seccomp-handler") {
         _ = std.os.linux.close(ctl[1]);
         const listener = recvFd(ctl[0]);
         _ = std.os.linux.close(ctl[0]);
         if (listener >= 0) {
             becomeHandlerIdentity(args, ids);
-            var h = handler.Handler.init(gpa, listener, handler.Config.fromNetwork(args.network, args.refused_fd, probeAddfdSend()));
+            var h = handler.Handler.init(gpa, listener, net);
             defer h.deinit();
             return @bitCast(h.run(pid));
         }
     }
-    if (use_namespace) {
+    if (builtin.os.tag == .linux and mechanism == .@"network-namespace") {
         _ = std.os.linux.close(ctl[1]);
         var listeners: netns.Listeners = .{};
         listeners.len = recvFds(ctl[0], &listeners.fds, @ptrCast(&listeners.roles));
         _ = std.os.linux.close(ctl[0]);
         if (listeners.len > 0) {
             _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
-            const hc = handler.Config.fromNetwork(args.network, null, false);
-            var relay = netns.Relay.init(gpa, .{ .proxy_tcp = hc.proxy_tcp, .proxy_unix = hc.proxy_unix }, listeners);
+            var relay = netns.Relay.init(gpa, net, listeners);
             defer relay.deinit();
             return @bitCast(relay.run(pid));
         }
@@ -416,8 +411,11 @@ fn killChildren(path: [*:0]const u8) usize {
 
 /// The Unix sockets the sandbox connects to by path: a Unix socket
 /// proxy, then `unixSockets`. The mount namespace keeps each of them
-/// (the socket alone, not its directory) in the sandbox's root.
-fn reachableSockets(arena: std.mem.Allocator, e: policy.Proxy) Error![]const []const u8 {
+/// (the socket alone, not its directory) in the sandbox's root, and the
+/// Seatbelt profile allows them.
+pub fn reachableSockets(arena: std.mem.Allocator, n: policy.Network) error{OutOfMemory}![]const []const u8 {
+    if (n != .proxy) return &.{};
+    const e = n.proxy;
     if (e.proxy != .unix) return e.unix_sockets;
     const out = arena.alloc([]const u8, 1 + e.unix_sockets.len) catch return error.OutOfMemory;
     out[0] = e.proxy.unix;
@@ -871,14 +869,14 @@ fn becomeHandlerIdentity(args: Args.Parsed, ids: Ids) void {
     if (builtin.os.tag != .linux) return;
     const linux = std.os.linux;
     if (args.uid != null) {
-        _ = linux.setresgid(0, ids.gid, 0);
-        _ = linux.setresuid(0, ids.uid, 0);
+        if (linux.errno(linux.setresgid(0, ids.gid, 0)) != .SUCCESS or linux.errno(linux.setresuid(0, ids.uid, 0)) != .SUCCESS) {
+            // Never serve the sandbox with root's file access; the command
+            // ends with this process.
+            writeStderr("agent-jail: the network handler cannot take the sandbox's identity\n");
+            c.exit(127);
+        }
     }
     _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
-}
-
-fn probeAddfdSend() bool {
-    return seccomp.probe().addfd_send;
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -1029,10 +1027,6 @@ fn mkdirPCreated(path: []const u8) Error!bool {
     return leaf_created;
 }
 
-fn mkdirP(path: []const u8) Error!void {
-    _ = try mkdirPCreated(path);
-}
-
 fn errnoToError() Error {
     return switch (c.lastErrno()) {
         .NOENT => error.FileNotFound,
@@ -1179,6 +1173,14 @@ test "socket-only policy selects only a backend that enforces it" {
     try std.testing.expectEqual(if (builtin.os.tag == .macos) Backend.sandbox_exec else Backend.none, backend);
 }
 
+test "a network limit alone selects the macOS backend" {
+    const expected = if (builtin.os.tag == .macos) Backend.sandbox_exec else Backend.none;
+    try std.testing.expectEqual(expected, pickBackend(.{ .network = .none }));
+    const proxy: policy.Proxy = .{ .proxy = .{ .tcp = .{ .host = "127.0.0.1", .port = 9 } }, .redirect = false, .dns = .refuse };
+    try std.testing.expectEqual(expected, pickBackend(.{ .network = .{ .proxy = proxy } }));
+    try std.testing.expectEqual(Backend.none, pickBackend(.{}));
+}
+
 fn seatbeltProfileFromFlags(arena: std.mem.Allocator, argv: []const [:0]const u8) ![]const u8 {
     var diag: policy.Diagnostic = .{};
     const p = (try Args.policyFromFlags(try Args.parse(arena, argv), &diag)).?;
@@ -1226,8 +1228,8 @@ test "chmod nonexistent → FileNotFound" {
     try std.testing.expectError(error.FileNotFound, chmod("/definitely/does/not/exist/12345", 0o700));
 }
 
-test "mkdirP rejects empty and oversized paths" {
-    try std.testing.expectError(error.PathTooLong, mkdirP(""));
+test "mkdirPCreated rejects empty and oversized paths" {
+    try std.testing.expectError(error.PathTooLong, mkdirPCreated(""));
     const huge = [_]u8{'a'} ** (std.fs.max_path_bytes + 1);
-    try std.testing.expectError(error.PathTooLong, mkdirP(&huge));
+    try std.testing.expectError(error.PathTooLong, mkdirPCreated(&huge));
 }

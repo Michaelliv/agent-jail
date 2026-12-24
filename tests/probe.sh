@@ -151,13 +151,7 @@ test_rw_path_writable() {
 }
 
 test_ro_path_not_writable() {
-  echo "[linux] write to --ro is blocked"
-  if is_macos; then
-    # On macOS --ro is an advisory passthrough; the kernel doesn't
-    # enforce it (see darwin.zig comment). --hide is the real primitive.
-    skip "macOS --ro is advisory (see darwin.zig)"
-    return
-  fi
+  echo "write to --ro is blocked"
   rm -rf "$TMP/ro" "$TMP/wsp" && mkdir -p "$TMP/ro" "$TMP/wsp"
   run_probe --rw "$TMP/wsp" --ro "$TMP/ro" -- write "$TMP/ro/x"
   local rc=$?
@@ -171,7 +165,7 @@ test_ro_path_not_writable() {
 test_outside_write_denied() {
   echo "[linux] write outside --rw is blocked (default-deny model)"
   if is_macos; then
-    skip "macOS uses default-allow + targeted --hide"
+    skip "the fixture is in /tmp, which stays writable on macOS (darwin.sh tests a folder outside it)"
     return
   fi
   rm -rf "$TMP/forbidden" "$TMP/wsp" && mkdir -p "$TMP/forbidden" "$TMP/wsp"

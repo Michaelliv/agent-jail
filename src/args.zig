@@ -57,8 +57,6 @@ pub const Parsed = struct {
     policy_flags: PolicyFlags = .{},
     /// From the policy (`--policy-fd` or `policyFromFlags`); open in the plain flag form.
     network: policy.Network = .open,
-    /// The policy's `require`; null in the plain flag form.
-    require: ?policy.Require = null,
     command: []const []const u8 = &.{},
 
     /// Any of the flags that a policy replaces.

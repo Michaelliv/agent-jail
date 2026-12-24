@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Runs the Linux test setups back to back (PLAN 11.1):
+# Runs the Linux test setups back to back:
 #   1. directly on this host (seccomp handler; mount namespace and Landlock)
 #   2. docker run with no security flags, as root (seccomp handler; uid switch; Landlock)
 #   3. docker run with the Landlock calls refused (seccomp handler; uid switch only)
 #   4. directly, with the network namespace forced (mount namespace and Landlock)
-# Each setup fails when the probe does not report its mechanisms.
+# Each setup fails when the probe does not report its mechanisms. Setups 1 and 4 run the debug build, whose safety
+# checks stop on an overflow or a bad index; setups 2 and 3 run the build the release ships.
 #
 # Environment:
 #   ZIG, BUN                 tool paths (default: zig and bun on PATH)
@@ -28,7 +29,7 @@ arch="$(uname -m)"
 
 echo "== build"
 (cd "$repo" && nice "$zig" build && nice "$zig" build test)
-(cd "$repo" && nice "$zig" build -Dtarget="$arch"-linux-musl -Doptimize=ReleaseSafe --prefix zig-out/musl)
+(cd "$repo" && nice "$zig" build -Dtarget="$arch"-linux-musl -Doptimize=ReleaseSmall --prefix zig-out/musl)
 mkdir -p "$repo/zig-out/test-bin"
 nice "$zig" cc -static -O2 -target "$arch"-linux-musl -o "$bypass" "$repo/tests/bypass/bypass.c"
 sshd="$repo/zig-out/test-bin/sshd"

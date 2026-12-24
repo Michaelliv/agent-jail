@@ -1,4 +1,4 @@
-// Network tests per mechanism (PLAN 11.1): each starts real processes under the launcher and checks what they could
+// Network tests per mechanism: each starts real processes under the launcher and checks what they could
 // and could not reach. The proxy is the reference proxy; destinations behind it are local servers.
 //
 // AGENT_JAIL_EXPECT_NETWORK=seccomp-handler|network-namespace makes the run fail unless the probe reports that
@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createSocket, type Socket as UdpSocket } from "node:dgram";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { createServer, type Server } from "node:net";
@@ -243,6 +243,73 @@ describe.skipIf(!linux)("network", () => {
   }, 30_000);
 });
 
+describe.skipIf(!linux || !has("python3"))("hostile programs", () => {
+  const python = (code: string) => `python3 - <<'PY'\n${code}\nPY`;
+
+  test("a name query with an impossible length ends its connection, not the resolver", async () => {
+    const script = python(`import socket, struct
+q = struct.pack('>6H', 7, 0x100, 1, 0, 0, 0) + b'\\x07example\\x04test\\x00' + struct.pack('>2H', 1, 1)
+def ask(b):
+    s = socket.create_connection(('127.0.0.1' if ${mechanism === "network-namespace" ? "True" : "False"} else '192.0.2.53', 53), 3); s.settimeout(3); s.sendall(b)
+    try: return len(s.recv(600)) > 0
+    except ConnectionResetError: return False
+print([ask(n + q) for n in (b'\\xff\\xff', b'\\xff\\xfe', b'\\x04\\x00')], ask(struct.pack('>H', len(q)) + q))`);
+    const r = await run(proxyPolicy(ep), script);
+    expect(r.stdout).toBe("[False, False, False] True\n");
+    expect(r.code).toBe(0);
+  }, 30_000);
+
+  test("a loopback port the command holds does not open the same port on another loopback address", async () => {
+    if (mechanism !== "seccomp-handler") return;
+    let accepted = 0;
+    const host = createServer((s) => (accepted++, s.end()));
+    await new Promise<void>((r) => host.listen(0, "127.0.0.2", () => r()));
+    const port = (host.address() as { port: number }).port;
+    try {
+      const script = python(`import socket
+s = socket.socket(); s.bind(('127.0.0.1', ${port})); s.listen()
+print('own', socket.create_connection(('127.0.0.1', ${port}), 3) is not None)
+try: socket.create_connection(('127.0.0.2', ${port}), 3); print('host reached')
+except OSError: print('host refused')`);
+      const r = await run(proxyPolicy(ep, { redirect: false, allowLoopbackListen: true }), script);
+      expect(r.stdout).toBe("own True\nhost refused\n");
+      expect(accepted).toBe(0);
+    } finally {
+      host.close();
+    }
+  }, 30_000);
+
+  test("an allowed socket replaced by a symbolic link leads nowhere", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "agent-jail-swap-"));
+    chmodSync(outside, 0o755);
+    const secret = join(outside, "secret.sock");
+    const path = join(work, "swapped.sock");
+    let accepted = 0;
+    const other = createServer((s) => (accepted++, s.end()));
+    await new Promise<void>((r) => other.listen(secret, () => r()));
+    chmodSync(secret, 0o777);
+    const uep = await startReferenceProxy({ listen: { unix: path }, reply });
+    chmodSync(path, 0o777);
+    try {
+      // The host's folder is swapped once the command runs, as a command with write access to it could.
+      const r = await run(proxyPolicy(uep), "sleep 1; curl -s -m 5 http://203.0.113.30/; echo rc=$?", () =>
+        setTimeout(() => {
+          renameSync(path, `${path}.old`);
+          execFileSync("ln", ["-s", secret, path]);
+        }, 400),
+      );
+      expect(r.stdout).not.toContain("rc=0");
+      expect(accepted).toBe(0);
+    } finally {
+      await uep.close();
+      other.close();
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(path, { force: true });
+      rmSync(`${path}.old`, { force: true });
+    }
+  }, 30_000);
+});
+
 describe.skipIf(!linux)("inheritance", () => {
   test("a background grandchild and an orphan keep the limits", async () => {
     const script = [
@@ -301,6 +368,9 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
   let tcpCanary: Server;
   let udpCanary: UdpSocket;
   let abstractCanary: Server;
+  /** A Unix datagram socket outside the sandbox: a python3 process that prints what it receives. */
+  let datagramCanary: ReturnType<typeof Bun.spawn> | undefined;
+  let datagramPath = "";
   let hits: string[] = [];
   const abstractName = `agent-jail-canary-${process.pid}`;
   let canaryPort = 0;
@@ -320,19 +390,27 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
       s.end();
     });
     await new Promise<void>((r) => abstractCanary.listen(`\0${abstractName}`, () => r()));
+    datagramPath = join(work, "datagram.sock");
+    datagramCanary = Bun.spawn(
+      ["python3", "-c", `import os,socket;s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);s.bind('${datagramPath}');os.chmod('${datagramPath}',0o777)\nwhile True: print(s.recv(100).decode(),flush=True)`],
+      { stdout: "pipe", stderr: "inherit" },
+    );
+    for (let i = 0; i < 100 && !existsSync(datagramPath); i++) await Bun.sleep(20);
+    expect(existsSync(datagramPath)).toBe(true);
   });
 
   afterAll(() => {
     tcpCanary?.close();
     udpCanary?.close();
     abstractCanary?.close();
+    datagramCanary?.kill();
   });
 
   test("every attempt is refused or redirected, never connected directly", async () => {
     if (mechanism !== "seccomp-handler") return;
     hits = [];
     const tcp = (ep.proxy as { tcp: { port: number } }).tcp;
-    const r = await run(proxyPolicy(ep), `${bypassBin} ${canaryPort} ${abstractName} ${tcp.port} "$PPID"`);
+    const r = await run(proxyPolicy(ep), `${bypassBin} ${canaryPort} ${abstractName} ${tcp.port} "$PPID" ${datagramPath}`);
     const lines = Object.fromEntries(
       r.stdout
         .trim()
@@ -353,6 +431,13 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
       "sctp-socket",
       "io-uring",
       "abstract-unix",
+      "unix-sendto",
+      "unix-sendmsg",
+      "unix-sendmmsg",
+      "unix-raw-sendmsg",
+      "unix-datagram-pair",
+      "listen-swap-v4",
+      "listen-swap-v6",
       "trace-handler",
       "read-handler-mem",
       "read-handler-vm",
@@ -363,6 +448,8 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
     for (const name of ["raw-ip-connect", "tcp-fastopen-connect", "address-race", "descriptor-swap"]) expect(lines[name]).toBeDefined();
     await Bun.sleep(300);
     expect(hits).toEqual([]);
+    datagramCanary!.kill();
+    expect(await new Response(datagramCanary!.stdout as ReadableStream).text()).toBe("");
   }, 60_000);
 });
 

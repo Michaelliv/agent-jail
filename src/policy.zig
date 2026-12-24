@@ -12,6 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
+const paths = @import("paths.zig");
 
 pub const TcpProxyAddress = struct {
     /// "127.0.0.1" or "::1".
@@ -92,18 +93,8 @@ pub const HiddenUnderGrants = enum { none, listable, readable };
 
 /// True when `path` is one of `grants` or lies below one.
 fn underAny(path: []const u8, grants: []const []const u8) bool {
-    const p = trimSlash(path);
-    for (grants) |g_raw| {
-        const g = trimSlash(g_raw);
-        if (g.len == 0) return true; // the root
-        if (std.mem.eql(u8, p, g)) return true;
-        if (p.len > g.len and std.mem.startsWith(u8, p, g) and p[g.len] == '/') return true;
-    }
+    for (grants) |g| if (paths.isUnder(path, g)) return true;
     return false;
-}
-
-fn trimSlash(path: []const u8) []const u8 {
-    return std.mem.trimEnd(u8, path, "/");
 }
 
 pub const Error = error{ InvalidPolicy, OutOfMemory };
@@ -121,12 +112,12 @@ pub fn parse(arena: Allocator, bytes: []const u8, diag: *Diagnostic) Error!Polic
         else => return fail(diag, "policy is not valid JSON"),
     };
     const obj = try expectObject(root, "policy", diag);
-    try onlyKeys(obj, &.{ "files", "network", "identity", "require" }, "policy", diag);
+    try onlyKeys(obj, &.{ "files", "network", "identity", "require" }, diag);
 
     var out: Policy = .{};
 
     const files = try expectObject(obj.get("files") orelse return fail(diag, "policy.files is required"), "policy.files", diag);
-    try onlyKeys(files, &.{ "readOnly", "readWrite", "listOnly", "hidden" }, "policy.files", diag);
+    try onlyKeys(files, &.{ "readOnly", "readWrite", "listOnly", "hidden" }, diag);
     out.read_only = try pathList(arena, files.get("readOnly") orelse return fail(diag, "policy.files.readOnly is required"), "policy.files.readOnly", diag);
     out.read_write = try pathList(arena, files.get("readWrite") orelse return fail(diag, "policy.files.readWrite is required"), "policy.files.readWrite", diag);
     if (files.get("listOnly")) |v| out.list_only = try pathList(arena, v, "policy.files.listOnly", diag);
@@ -136,7 +127,7 @@ pub fn parse(arena: Allocator, bytes: []const u8, diag: *Diagnostic) Error!Polic
 
     if (obj.get("identity")) |v| {
         const id = try expectObject(v, "policy.identity", diag);
-        try onlyKeys(id, &.{ "uid", "gid" }, "policy.identity", diag);
+        try onlyKeys(id, &.{ "uid", "gid" }, diag);
         out.identity = .{
             .uid = try expectU32(id.get("uid") orelse return fail(diag, "policy.identity.uid is required"), "policy.identity.uid", diag),
             .gid = try expectU32(id.get("gid") orelse return fail(diag, "policy.identity.gid is required"), "policy.identity.gid", diag),
@@ -157,16 +148,16 @@ fn parseNetwork(arena: Allocator, v: Value, diag: *Diagnostic) Error!Network {
     const obj = try expectObject(v, "policy.network", diag);
     const mode = try expectString(obj.get("mode") orelse return fail(diag, "policy.network.mode is required"), "policy.network.mode", diag);
     if (std.mem.eql(u8, mode, "open")) {
-        try onlyKeys(obj, &.{"mode"}, "policy.network", diag);
+        try onlyKeys(obj, &.{"mode"}, diag);
         return .open;
     }
     if (std.mem.eql(u8, mode, "none")) {
-        try onlyKeys(obj, &.{"mode"}, "policy.network", diag);
+        try onlyKeys(obj, &.{"mode"}, diag);
         return .none;
     }
     if (!std.mem.eql(u8, mode, "proxy")) return fail(diag, "policy.network.mode must be \"open\", \"none\" or \"proxy\"");
 
-    try onlyKeys(obj, &.{ "mode", "proxy", "unixSockets", "redirect", "dns", "allowLoopbackListen" }, "policy.network", diag);
+    try onlyKeys(obj, &.{ "mode", "proxy", "unixSockets", "redirect", "dns", "allowLoopbackListen" }, diag);
     var e: Proxy = .{
         .proxy = try parseProxy(obj.get("proxy") orelse return fail(diag, "policy.network.proxy is required"), diag),
         .redirect = try expectBool(obj.get("redirect") orelse return fail(diag, "policy.network.redirect is required"), "policy.network.redirect", diag),
@@ -193,7 +184,7 @@ fn parseProxy(v: Value, diag: *Diagnostic) Error!ProxyAddress {
         return .{ .unix = path };
     }
     const tcp = try expectObject(obj.get("tcp") orelse return fail(diag, "policy.network.proxy must have exactly one of \"tcp\" or \"unix\""), "policy.network.proxy.tcp", diag);
-    try onlyKeys(tcp, &.{ "host", "port" }, "policy.network.proxy.tcp", diag);
+    try onlyKeys(tcp, &.{ "host", "port" }, diag);
     const host = try expectString(tcp.get("host") orelse return fail(diag, "policy.network.proxy.tcp.host is required"), "policy.network.proxy.tcp.host", diag);
     if (!isProxyHost(host)) return fail(diag, "policy.network.proxy.tcp.host must be \"127.0.0.1\" or \"::1\"");
     const port = try expectU32(tcp.get("port") orelse return fail(diag, "policy.network.proxy.tcp.port is required"), "policy.network.proxy.tcp.port", diag);
@@ -259,14 +250,11 @@ fn pathList(arena: Allocator, v: Value, what: []const u8, diag: *Diagnostic) Err
     return out;
 }
 
-fn onlyKeys(obj: std.json.ObjectMap, allowed: []const []const u8, what: []const u8, diag: *Diagnostic) Error!void {
+fn onlyKeys(obj: std.json.ObjectMap, allowed: []const []const u8, diag: *Diagnostic) Error!void {
     var it = obj.iterator();
     outer: while (it.next()) |entry| {
         for (allowed) |k| if (std.mem.eql(u8, k, entry.key_ptr.*)) continue :outer;
-        _ = what;
-        diag.message = "unknown key";
-        diag.field = entry.key_ptr.*;
-        return error.InvalidPolicy;
+        return failAt(diag, entry.key_ptr.*, "unknown key");
     }
 }
 

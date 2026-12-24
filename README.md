@@ -91,7 +91,7 @@ mount namespace file layer and the network layers.
 | **uid switch** | `--uid N` and caller is root | `setgroups(0)` / `setresgid` / `setresuid` in the child before exec; POSIX permission check enforces the boundary. Works on any UNIX kernel. |
 | **Landlock** | `--rw` / `--ro` / `--system-ro` / `--list` on Linux 5.13+ with the LSM enabled | Kernel-enforced path-beneath rules applied in the child before exec. Works **unprivileged** — no root, no caps, no `--privileged` container flag. The only mechanism that works on Render, Fly, and other managed platforms. |
 | **PID namespace** | The uid switch or Landlock applies, on Linux with unprivileged user namespaces enabled (default on most distros; not in a default Docker container, whose seccomp profile refuses them) | Double-fork through `unshare(CLONE_NEWUSER \| CLONE_NEWNS \| CLONE_NEWPID)`: agent-jail's init is PID 1 of a fresh PID namespace, mounts that namespace's `/proc`, and runs the command as PID 2. The command's `/proc` only shows its own subtree, and `kill(2)` can only reach processes it itself spawned — sibling agents and the host are invisible and unreachable. When the command exits, init exits with its status and the kernel ends every other process of the namespace (background jobs, daemons, orphans). The command keeps its uid inside. |
-| **Sandbox kext** | Any path verb or `--unix-socket` on macOS | Renders an SBPL profile from `--rw`/`--ro`/`--hide` and exec's `sandbox-exec(1)`. The macOS kernel honors the rules the same way it does for Chromium and Docker. Works unprivileged. With any path verb the profile denies every write except under `--rw`, the temp folders (`/private/tmp` and `$TMPDIR`'s per-user folder) and the devices a shell writes (`/dev/null`, `/dev/tty`, `/dev/fd`, ...); `--ro` paths are read-only, `--hide` paths are denied, and the more specific path wins. Reads start from `(allow default)`: paths outside the verbs stay readable. |
+| **Sandbox kext** | Any path verb, `--unix-socket` or a network limit on macOS | Renders an SBPL profile from `--rw`/`--ro`/`--hide` and exec's `sandbox-exec(1)`. The macOS kernel honors the rules the same way it does for Chromium and Docker. Works unprivileged. With any path verb the profile denies every write except under `--rw`, the temp folders (`/private/tmp` and `$TMPDIR`'s per-user folder) and the devices a shell writes (`/dev/null`, `/dev/tty`, `/dev/fd`, ...); `--ro` paths are read-only, `--hide` paths are denied, and the more specific path wins. Reads start from `(allow default)`: paths outside the verbs stay readable. |
 
 ### Processes the command leaves behind
 
@@ -202,7 +202,8 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   read-only tmpfs) holding only the policy's paths, read-only paths as
   read-only mounts, list-only paths as empty directories that list only
   the granted entries below them, and hidden paths inside a granted tree
-  covered by an empty read-only directory or file. Every other path does
+  covered by an empty read-only directory or file (a path granted inside a
+  hidden one stays open). Every other path does
   not exist for the sandbox, so the policy names what the command needs:
   the dynamic loader's directories (`/lib`, `/lib64`, also where they are
   links into `/usr`), `/proc`, `/dev/null`; without the loader's
@@ -240,7 +241,7 @@ package of the same version, or the repository's `zig-out/bin/agent-jail`.
 
 | Host | Mechanism | Redirect and names |
 |---|---|---|
-| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen`, IPv4/IPv6 datagram sockets and addressed datagrams go to the launcher, which stays outside the sandbox, reads the address once, connects itself and installs its socket over the caller's descriptor. Landlock adds the proxy port rule (ABI 4+) and the signal and abstract-socket scopes (ABI 6+). | yes; the header also carries the process id (TLV `0xE0`); with `dns: "synthetic"` glibc gets `RES_OPTIONS=use-vc` |
+| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen`, TCP and datagram sockets and addressed datagrams go to the launcher, which stays outside the sandbox, reads the address once, connects itself and installs its socket over the caller's descriptor. The sockets a process creates itself reach nothing: TCP sockets are parked on a loopback port where they cannot listen, datagram sockets are Unix seqpacket sockets that ignore addresses. Landlock adds the proxy port rule (ABI 4+) and the signal and abstract-socket scopes (ABI 6+). | yes; the header also carries the process id (TLV `0xE0`); with `dns: "synthetic"` glibc gets `RES_OPTIONS=use-vc` |
 | Linux with unprivileged user namespaces, where the handler is missing | **network namespace**: only loopback inside, an nftables redirect of other TCP to a relay that runs outside and joins the sockets with `splice`, with `dns: "synthetic"` a resolver on 127.0.0.1:53, and its own `resolv.conf` | yes where the kernel takes the nftables redirect (`namespaceRedirect` in the probe), else other destinations and names are refused (synthetic names reported in `notEnforced`); Unix socket connections are not limited (reported in `notEnforced`); loopback listeners are the namespace's own |
 | macOS | **Seatbelt**: refuses every network operation except the proxy and the listed Unix sockets; with `allowLoopbackListen`, listening on and connecting to every loopback port (reported in `notEnforced`); refuses the name-lookup service, allows `trustd` | no: other destinations and names are refused |
 
@@ -252,9 +253,17 @@ Refused attempts (seccomp handler only) reach `onRefused` as
 `unix`, `port` is absent for Unix sockets, `pid` is the process id as the
 host sees it. If the handler or relay dies, the next connection fails; it
 never connects directly. Known limits of
-the seccomp handler: datagrams to pathname Unix sockets through
-`sendmsg` are not checked; a redirected socket reports the proxy as its
-peer (`getpeername`) and loses socket options set before `connect`. A
+the seccomp handler: Unix datagram sockets do not work, so `unixSockets`
+reaches stream and seqpacket sockets only (not `/dev/log`) and a Unix
+datagram `socketpair` fails; a listed socket is the one its path named at
+launch, and a path that becomes a symbolic link afterwards is refused; a
+redirected socket reports the proxy as its
+peer (`getpeername`) and loses socket options set before `connect`; a
+loopback address and port the command listened on stay reachable for it
+after it closes them, also when a service of the host takes them; with
+`allowLoopbackListen`, a program that swaps descriptors between threads
+during `bind` and `listen` may get an IPv6 socket to listen that the
+handler did not bind. A
 process that outlives the launcher (only possible after a SIGKILL to the
 launcher on a host without the PID namespace) can no longer connect.
 
@@ -329,7 +338,7 @@ python3 tests/unix-socket.py                 # real connections + fallback contr
 ./tests/pidns.sh                            # 7 PID-namespace probes: PID 2 under init, /proc,
                                             #   kill, leftovers, SIGTERM, SIGKILL and the
                                             #   128 + signal status (Linux only)
-./tests/darwin.sh                           # 13 Sandbox-kext probes (macOS only)
+./tests/darwin.sh                           # 16 Sandbox-kext probes (macOS only)
 ./tests/edge.sh                             # 17 edge cases: SBPL injection,
                                             #   dotdot paths, stdin/stdout
                                             #   size, fork-bomb reaping,

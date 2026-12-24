@@ -15,9 +15,8 @@ const Identity = @import("policy.zig").Identity;
 pub const Error = error{ Unshare, IdMap };
 
 /// unshare(CLONE_NEWUSER | `flags`) and write the id maps. Without root the
-/// caller's uid and gid map to 0 inside (`map_to_root`) or to themselves; as
-/// root, 0 and the identity's ids map to themselves.
-pub fn enter(flags: usize, identity: ?Identity, map_to_root: bool) Error!void {
+/// caller's uid and gid map to themselves; as root, 0 and the identity's ids do.
+pub fn enter(flags: usize, identity: ?Identity) Error!void {
     const uid = linux.getuid();
     const gid = linux.getgid();
     if (uid == 0) return enterAsRoot(flags, identity orelse .{ .uid = 0, .gid = 0 });
@@ -27,11 +26,9 @@ pub fn enter(flags: usize, identity: ?Identity, map_to_root: bool) Error!void {
     _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 1, 0, 0, 0);
     if (!ok(linux.unshare(linux.CLONE.NEWUSER | flags))) return error.Unshare;
     var buf: [64]u8 = undefined;
-    const inner_uid = if (map_to_root) 0 else uid;
-    const inner_gid = if (map_to_root) 0 else gid;
     writeFile("/proc/self/setgroups", "deny") catch return error.IdMap;
-    writeFile("/proc/self/uid_map", std.fmt.bufPrint(&buf, "{d} {d} 1", .{ inner_uid, uid }) catch unreachable) catch return error.IdMap;
-    writeFile("/proc/self/gid_map", std.fmt.bufPrint(&buf, "{d} {d} 1", .{ inner_gid, gid }) catch unreachable) catch return error.IdMap;
+    writeFile("/proc/self/uid_map", std.fmt.bufPrint(&buf, "{d} {d} 1", .{ uid, uid }) catch unreachable) catch return error.IdMap;
+    writeFile("/proc/self/gid_map", std.fmt.bufPrint(&buf, "{d} {d} 1", .{ gid, gid }) catch unreachable) catch return error.IdMap;
 }
 
 fn enterAsRoot(flags: usize, id: Identity) Error!void {

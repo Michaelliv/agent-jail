@@ -12,12 +12,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 0
 fi
 
-require_tools sh cat echo true id
+require_tools sh cat echo true id nc
 
 TMP=$(mktemp -d)
 # A folder outside the temp folders, which stay writable under the write limit.
 OUTSIDE=$(mktemp -d "$HOME/.agent-jail-darwin.XXXXXX")
-trap 'rm -rf "$TMP" "$OUTSIDE" 2>/dev/null' EXIT
+trap 'rm -rf "$TMP" "$OUTSIDE" 2>/dev/null; stop_listeners' EXIT
 
 # ── Real isolation: --hide is kernel-enforced ──────────────────────
 
@@ -106,6 +106,48 @@ test_rw_and_tmpdir_writable() {
   [[ "$out" == $'a\nb' ]] && ok "wrote all three" || fail "got '$out'"
 }
 
+# ── Network limits, with no path verb: they select the kext on their own ─
+
+PORT=$((20000 + $$ % 20000))
+OTHER_PORT=$((PORT + 1))
+LISTENERS=()
+
+stop_listeners() {
+  [[ ${#LISTENERS[@]} -gt 0 ]] && kill "${LISTENERS[@]}" 2>/dev/null
+  LISTENERS=()
+}
+
+# Exit status of connecting to 127.0.0.1:$1 under the remaining flags.
+connect_under() {
+  local port=$1; shift
+  "$BIN" "$@" -- /usr/bin/nc -z -w 2 127.0.0.1 "$port" >/dev/null 2>&1
+}
+
+test_network_limits() {
+  local port
+  for port in "$PORT" "$OTHER_PORT"; do
+    /usr/bin/nc -lk 127.0.0.1 "$port" >/dev/null 2>&1 &
+    LISTENERS+=($!)
+  done
+  sleep 0.5
+
+  echo "test: --network open reaches the listener (control)"
+  connect_under "$PORT" --network open && ok "connected" || fail "the control connection failed"
+
+  echo "test: --network none alone blocks every connection"
+  connect_under "$PORT" --network none && fail "connected" || ok "blocked"
+
+  echo "test: --network proxy alone reaches the proxy and nothing else"
+  local flags=(--network proxy --proxy "127.0.0.1:$PORT" --dns refuse)
+  if connect_under "$PORT" "${flags[@]}" && ! connect_under "$OTHER_PORT" "${flags[@]}"; then
+    ok "proxy reached, other port blocked"
+  else
+    fail "the proxy was not reached, or another port was"
+  fi
+
+  stop_listeners
+}
+
 # ── Symlink resolution ─────────────────────────────────────────────
 
 test_realpath_resolves_tmp() {
@@ -173,6 +215,7 @@ test_ro_works_without_best_effort
 test_ro_blocks_write
 test_ungranted_write_blocked
 test_rw_and_tmpdir_writable
+test_network_limits
 test_realpath_resolves_tmp
 test_exit_code_propagates
 test_signal_propagates

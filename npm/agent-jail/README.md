@@ -133,7 +133,9 @@ it first.
 - `{ mode: "proxy", proxy, redirect, dns, unixSockets?, allowLoopbackListen? }`:
   the processes reach only `proxy`, a listener the caller owns
   (`{ tcp: { host: "127.0.0.1" | "::1", port } }` or `{ unix: path }`),
-  and the listed Unix sockets. agent-jail does not proxy anything itself; the caller runs the listener.
+  and the listed Unix sockets (under the seccomp handler stream and
+  seqpacket sockets, not datagram ones such as `/dev/log`). agent-jail does
+  not proxy anything itself; the caller runs the listener.
   - `redirect: true`: TCP connections to any other destination arrive at
     the proxy with a PROXY protocol v2 header carrying the original
     destination (Linux; under the network namespace where the kernel

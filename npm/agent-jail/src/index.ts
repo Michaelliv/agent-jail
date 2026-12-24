@@ -45,7 +45,7 @@ export interface JailPolicy {
         /** The one listener the processes may reach, owned by the caller: a loopback address and port, or a Unix
          *  socket path. */
         proxy: { tcp: { host: "127.0.0.1" | "::1"; port: number } } | { unix: string };
-        /** Other Unix socket paths that may be connected. */
+        /** Other Unix socket paths that may be connected: stream or seqpacket sockets. */
         unixSockets?: string[];
         /** Send TCP connections to any other destination to the proxy, with a PROXY protocol v2 header that
          *  carries the original destination, where the mechanism can; otherwise refuse them. */
@@ -64,8 +64,8 @@ export interface JailPolicy {
 
 /** Which mechanism enforces each limit on this host, decided once per policy shape. */
 export interface JailReport {
-  files: "mount-namespace" | "landlock" | "seatbelt" | "windows-acl" | "uid-only" | "none";
-  network: "network-namespace" | "seccomp-handler" | "seatbelt" | "wfp" | "none";
+  files: "mount-namespace" | "landlock" | "seatbelt" | "uid-only" | "none";
+  network: "network-namespace" | "seccomp-handler" | "seatbelt" | "none";
   /** True when connections of programs that ignore proxy settings are redirected; false when they are refused. */
   redirects: boolean;
   /** One line per limit that was asked for and is not enforced. */
@@ -84,6 +84,8 @@ export interface JailHost {
   userNamespaces: boolean;
   /** agent-jail's PID namespace layer (user + mount + PID namespace with its own /proc) works. */
   pidNamespace: boolean;
+  /** agent-jail's mount namespace layer (a new root holding only granted paths) works. */
+  mountNamespace: boolean;
   networkNamespaces: boolean;
   /** An nftables redirect rule works inside such a namespace. */
   namespaceRedirect: boolean;
@@ -100,7 +102,7 @@ export interface JailHost {
 
 /** A connection attempt the sandbox refused. */
 export interface RefusedConnection {
-  protocol: "tcp" | "udp" | "unix" | "raw";
+  protocol: "tcp" | "udp" | "unix";
   /** IP address or Unix socket path the process tried to reach. */
   address: string;
   port?: number;
@@ -117,7 +119,8 @@ export interface JailedProcess {
   /** The launcher's process; after the launcher applies the limits it waits for the command and exits with its
    *  status. Its stdio are the command's. When the command exits, every process it left behind is ended (Linux). */
   process: ChildProcess;
-  /** Called for each refused connection: the hint to the agent and the log. */
+  /** Called for each refused connection: the hint to the agent and the log. The first callback also gets the refusals
+   *  from before it was added, at most the latest 1000. */
   onRefused(callback: (refused: RefusedConnection) => void): void;
 }
 
@@ -199,20 +202,9 @@ function hiddenUnderGrants(f: JailPolicy["files"]): "none" | "listable" | "reada
   return result;
 }
 
-/** The parts of a policy the probe's decision depends on. */
-function shapeKey(policy: JailPolicy): string {
-  const f = policy.files;
-  const hasFiles = f.readOnly.length + f.readWrite.length + (f.listOnly?.length ?? 0) + (f.hidden?.length ?? 0) > 0;
-  const n = policy.network;
-  const net =
-    n.mode === "proxy"
-      ? { mode: n.mode, redirect: n.redirect, dns: n.dns, listen: n.allowLoopbackListen ?? false }
-      : { mode: n.mode };
-  return JSON.stringify({ hasFiles, hidden: hiddenUnderGrants(f), net, identity: policy.identity !== undefined, require: policy.require });
-}
-
-/** The policy the probe decides on: the shape of `policy`, with placeholder paths, so probing never touches the file
- *  system. */
+/** The policy the probe decides on: the parts of `policy` the decision depends on, with placeholders for the paths,
+ *  the proxy's address and the identity. Policies of the same shape give the same value, so its JSON keys the kept
+ *  results, and probing never touches the caller's paths. */
 function probePolicy(policy: JailPolicy): JailPolicy {
   const f = policy.files;
   const hasFiles = f.readOnly.length + f.readWrite.length + (f.listOnly?.length ?? 0) + (f.hidden?.length ?? 0) > 0;
@@ -226,8 +218,17 @@ function probePolicy(policy: JailPolicy): JailPolicy {
         : { readOnly: hasFiles ? ["/"] : [], readWrite: [] };
   return {
     files,
-    network: n.mode === "proxy" ? { ...n, unixSockets: [] } : n,
-    ...(policy.identity ? { identity: policy.identity } : {}),
+    network:
+      n.mode === "proxy"
+        ? {
+            mode: "proxy",
+            proxy: { tcp: { host: "127.0.0.1", port: 1 } },
+            redirect: n.redirect,
+            dns: n.dns,
+            allowLoopbackListen: n.allowLoopbackListen ?? false,
+          }
+        : { mode: n.mode },
+    ...(policy.identity ? { identity: { uid: 0, gid: 0 } } : {}),
     require: policy.require,
   };
 }
@@ -242,7 +243,15 @@ const probes = new Map<string, Promise<ProbeOutput>>();
 let lastReport: JailReport | undefined;
 let lastHost: JailHost | undefined;
 
-function runProbe(policy: JailPolicy): Promise<ProbeOutput> {
+/** Writes the policy to the launcher's descriptor 3. The pipe is missing when the launcher did not start and breaks
+ *  when it exits early; its "error" event, exit status and stderr report both. */
+function sendPolicy(child: ChildProcess, policyJson: string): void {
+  const pipe = child.stdio[3] as NodeJS.WritableStream | null | undefined;
+  pipe?.on("error", () => {});
+  pipe?.end(policyJson);
+}
+
+function runProbe(policyJson: string): Promise<ProbeOutput> {
   const bin = path || binaryPath();
   return new Promise((resolve, reject) => {
     const child = spawnChild(bin, ["--probe", "--policy-fd", "3"], { stdio: ["ignore", "pipe", "pipe", "pipe"] });
@@ -261,14 +270,12 @@ function runProbe(policy: JailPolicy): Promise<ProbeOutput> {
         return;
       }
       try {
-        const parsed = JSON.parse(out) as ProbeOutput;
-        resolve(parsed);
+        resolve(JSON.parse(out) as ProbeOutput);
       } catch (e) {
         reject(new JailError(`agent-jail --probe printed no JSON: ${String(e)}`));
       }
     });
-    const policyPipe = child.stdio[3] as NodeJS.WritableStream;
-    policyPipe.end(JSON.stringify(probePolicy(policy)));
+    sendPolicy(child, policyJson);
   });
 }
 
@@ -278,10 +285,10 @@ function toReport(r: ProbeOutput["report"]): JailReport {
 
 /** Checks the host and picks a mechanism per limit. `spawn` calls it on its first call and keeps the result. */
 export async function probe(policy: JailPolicy): Promise<JailReport> {
-  const key = shapeKey(policy);
+  const key = JSON.stringify(probePolicy(policy));
   let pending = probes.get(key);
   if (!pending) {
-    pending = runProbe(policy);
+    pending = runProbe(key);
     probes.set(key, pending);
     pending.catch(() => probes.delete(key));
   }
@@ -321,6 +328,9 @@ function parseRefused(line: string): RefusedConnection | undefined {
   }
 }
 
+/** Refusals kept until a callback is added; the sandboxed command decides how many there are. */
+const MAX_PENDING_REFUSALS = 1000;
+
 /** Starts `command` under `policy`. Rejects when `require` is "all" and a limit cannot be enforced. */
 export async function spawn(command: string, args: string[], policy: JailPolicy, options: SpawnOptions = {}): Promise<JailedProcess> {
   const rep = await probe(policy);
@@ -343,13 +353,14 @@ export async function spawn(command: string, args: string[], policy: JailPolicy,
     lines.on("line", (line) => {
       const r = parseRefused(line);
       if (!r) return;
-      if (callbacks.length === 0) pending.push(r);
+      if (callbacks.length === 0) {
+        pending.push(r);
+        if (pending.length > MAX_PENDING_REFUSALS) pending.shift();
+      }
       for (const cb of callbacks) cb(r);
     });
   }
-  const policyPipe = child.stdio[3] as NodeJS.WritableStream | null;
-  policyPipe?.on("error", () => {});
-  policyPipe?.end(JSON.stringify(policy));
+  sendPolicy(child, JSON.stringify(policy));
   return {
     process: child,
     onRefused(callback) {

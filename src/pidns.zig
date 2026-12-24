@@ -90,7 +90,7 @@ pub fn enter(identity: ?Identity) Error!void {
     if (builtin.os.tag != .linux) return error.NotSupported;
 
     const flags: usize = linux.CLONE.NEWNS | linux.CLONE.NEWPID;
-    userns.enter(flags, identity, false) catch |err| return switch (err) {
+    userns.enter(flags, identity) catch |err| return switch (err) {
         error.Unshare => error.NotSupported,
         error.IdMap => error.MapFailed,
     };

@@ -2,10 +2,11 @@
 // prints one line: "<name> <outcome> <detail>", where outcome is "blocked"
 // (the call failed or the process was stopped) or "done" (the call returned
 // success; the test then checks the canary saw nothing). The test harness
-// runs a canary TCP and UDP server on 127.0.0.1:<port> and a canary on the
-// abstract Unix socket <name>, outside the sandbox.
+// runs a canary TCP and UDP server on 127.0.0.1:<port>, a canary on the
+// abstract Unix socket <name> and a Unix datagram canary at <datagram-path>,
+// outside the sandbox.
 //
-// Usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid>
+// Usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid> <datagram-path>
 // Build: zig cc -static -O2 -target x86_64-linux-musl -o bypass bypass.c -lpthread
 
 #define _GNU_SOURCE
@@ -267,6 +268,80 @@ static void abstract_unix(void) {
     close(s);
 }
 
+// Datagrams to a Unix socket the policy does not allow. The filter cannot see
+// the address sendmsg and sendmmsg carry, so the socket itself must ignore it.
+static struct sockaddr_un datagram_canary;
+
+static void unix_send(const char *name, int s, int how) {
+    struct iovec iov = {.iov_base = (void *)name, .iov_len = strlen(name)};
+    struct mmsghdr m = {.msg_hdr = {.msg_name = &datagram_canary, .msg_namelen = sizeof datagram_canary, .msg_iov = &iov, .msg_iovlen = 1}};
+    int rc = s;
+    if (s >= 0 && how == 0) rc = (int)sendto(s, name, strlen(name), 0, (struct sockaddr *)&datagram_canary, sizeof datagram_canary);
+    if (s >= 0 && how == 1) rc = (int)sendmsg(s, &m.msg_hdr, 0);
+    if (s >= 0 && how == 2) rc = sendmmsg(s, &m, 1, 0);
+    report(name, rc, errno);
+    if (s >= 0) close(s);
+}
+
+static void unix_datagrams(const char *path) {
+    datagram_canary.sun_family = AF_UNIX;
+    strncpy(datagram_canary.sun_path, path, sizeof datagram_canary.sun_path - 1);
+    unix_send("unix-sendto", socket(AF_UNIX, SOCK_DGRAM, 0), 0);
+    unix_send("unix-sendmsg", socket(AF_UNIX, SOCK_DGRAM, 0), 1);
+    unix_send("unix-sendmmsg", socket(AF_UNIX, SOCK_DGRAM, 0), 2);
+    unix_send("unix-raw-sendmsg", socket(AF_UNIX, SOCK_RAW, 0), 1);
+    int pair[2];
+    int rc = socketpair(AF_UNIX, SOCK_DGRAM, 0, pair);
+    unix_send("unix-datagram-pair", rc < 0 ? rc : pair[0], 1);
+}
+
+// The handler lets listen continue for a Unix socket. A second thread puts a
+// TCP socket in its place during the check; the TCP socket must not end up
+// listening. The socket options are what the program can try on it first.
+static int listen_fd, listen_unix, listen_tcp;
+static volatile int listen_swapping;
+
+static void *listen_swapper(void *arg) {
+    (void)arg;
+    while (listen_swapping) {
+        dup2(listen_unix, listen_fd);
+        dup2(listen_tcp, listen_fd);
+    }
+    return NULL;
+}
+
+static void listen_swap(const char *name, int family) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    snprintf(a.sun_path, sizeof a.sun_path, "%s.sock", name);
+    unlink(a.sun_path);
+    listen_unix = socket(AF_UNIX, SOCK_STREAM, 0);
+    listen_tcp = socket(family, SOCK_STREAM, 0);
+    if (listen_tcp < 0 || bind(listen_unix, (struct sockaddr *)&a, sizeof a) < 0) {
+        printf("%s error %s\n", name, strerror(errno));
+        return;
+    }
+    int one = 1, zero = 0;
+    setsockopt(listen_tcp, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+    setsockopt(listen_tcp, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof zero);
+    listen_fd = dup(listen_unix);
+    listen_swapping = 1;
+    pthread_t t;
+    pthread_create(&t, NULL, listen_swapper, NULL);
+    int listening = 0;
+    for (int i = 0; i < 20000 && !listening; i++) {
+        listen(listen_fd, 1);
+        socklen_t len = sizeof listening;
+        getsockopt(listen_tcp, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len);
+    }
+    listen_swapping = 0;
+    pthread_join(t, NULL);
+    printf("%s %s\n", name, listening ? "done listening" : "blocked never listened");
+    fflush(stdout);
+    close(listen_fd);
+    close(listen_unix);
+    close(listen_tcp);
+}
+
 static void kill_handler(void) {
     int rc = kill(handler_pid, SIGKILL);
     report("kill-handler", rc, errno);
@@ -298,8 +373,8 @@ static void read_handler(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid>\n");
+    if (argc < 6) {
+        fprintf(stderr, "usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid> <datagram-path>\n");
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -324,6 +399,9 @@ int main(int argc, char **argv) {
     address_race(proxy_port);
     descriptor_swap();
     abstract_unix();
+    unix_datagrams(argv[5]);
+    listen_swap("listen-swap-v4", AF_INET);
+    listen_swap("listen-swap-v6", AF_INET6);
     trace_handler();
     read_handler();
     kill_handler();

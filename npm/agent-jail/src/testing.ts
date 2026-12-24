@@ -99,6 +99,8 @@ export async function startReferenceProxy(options: ReferenceProxyOptions = {}): 
         const eol = text.indexOf("\r\n");
         if (eol < 0 && prefix.length < MAX_PREFIX && /^[A-Z]{3,8} /.test(text)) return;
         const m = eol >= 0 ? /^([A-Z]{3,8}) (\S+) HTTP\/1\.[01]$/.exec(text.slice(0, eol)) : null;
+        // A tunnel starts after the request's blank line; what comes before it is not for the target.
+        if (m?.[1] === "CONNECT" && !text.includes("\r\n\r\n") && prefix.length < MAX_PREFIX) return;
         if (m) rec.proxyRequest = { method: m[1], target: m[2] };
       }
       decided = true;

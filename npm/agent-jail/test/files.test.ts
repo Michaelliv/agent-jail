@@ -1,4 +1,4 @@
-// File tests (PLAN 11.1, group Files): each starts a real process under the launcher and checks which paths it
+// File tests: each starts a real process under the launcher and checks which paths it
 // could read and write. AGENT_JAIL_EXPECT_FILES=mount-namespace|landlock|uid-only makes the run fail unless the probe
 // reports that mechanism.
 
@@ -30,8 +30,8 @@ function policy(): JailPolicy {
   };
 }
 
-async function run(script: string, cwd = work): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const j = await spawn("/bin/sh", ["-c", script], policy(), { cwd, env: { ...process.env, HOME: work }, stdio: ["ignore", "pipe", "pipe"] });
+async function run(script: string, cwd = work, jailPolicy = policy()): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const j = await spawn("/bin/sh", ["-c", script], jailPolicy, { cwd, env: { ...process.env, HOME: work }, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   j.process.stdout?.on("data", (b) => (stdout += b));
@@ -108,6 +108,35 @@ describe.skipIf(!linux)("files", () => {
     const top = r.stdout.split("\n")[4].trim().split(" ");
     const allowed = new Set([...system, readOnlyDir, work].map((p) => p.split("/")[1]));
     for (const name of top) expect(allowed.has(name)).toBe(true);
+  });
+
+  test("a path granted inside a hidden one is open, its siblings are not", async () => {
+    if (mechanism !== "mount-namespace") return;
+    const own = join(hidden, "deep", "own");
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, "file"), "own\n");
+    if (root && identity) execFileSync("chown", ["-R", `${identity.uid}:${identity.gid}`, own]);
+    const script = `cat ${own}/file; echo new > ${own}/new && cat ${own}/new; cat ${hidden}/secret 2>/dev/null; ls ${hidden}; touch ${hidden}/x 2>/dev/null && echo written`;
+    const files = { ...policy().files, readWrite: [work, own, "/dev/null"] };
+    // Under a new root, and in place when the policy grants "/".
+    for (const f of [files, { ...files, readOnly: ["/"], listOnly: [] }]) {
+      const r = await run(script, work, { ...policy(), files: f });
+      expect(r.stdout).toBe("own\nnew\ndeep\n");
+    }
+  });
+
+  test("a hidden path named through a symbolic link hides what the link leads to", async () => {
+    if (mechanism !== "mount-namespace") return;
+    const link = join(work, "hidden-link");
+    symlinkSync(hidden, link);
+    const r = await run(`cat ${hidden}/secret ${link}/secret 2>/dev/null`, work, { ...policy(), files: { ...policy().files, hidden: [link] } });
+    expect(r.stdout).toBe("");
+  });
+
+  test("a command started in a hidden directory does not keep it", async () => {
+    if (mechanism !== "mount-namespace") return;
+    const r = await run("cat ./secret 2>/dev/null; ls", hidden, { ...policy(), files: { readOnly: ["/"], readWrite: ["/dev/null"], hidden: [hidden] } });
+    expect(r.stdout).toBe("");
   });
 
   test("files of processes outside the sandbox stay closed through /proc", async () => {

@@ -14,16 +14,19 @@
 //!   3. list-only paths become empty directories of the new root, so listing
 //!      them shows only the granted entries below;
 //!   4. hidden paths inside a granted tree get an empty read-only directory
-//!      or file mounted over them;
+//!      or file mounted over them, their symbolic links resolved first; a
+//!      path granted inside a hidden one is mounted in that directory;
 //!   5. the new root is made read-only and pivot_root makes it `/`; the old
 //!      root is detached, and the working directory is entered again inside
 //!      the new root.
+//! A policy that grants `/` keeps the current root: only step 4 applies.
 //! Landlock, applied after this, then sees the same paths.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const policy = @import("policy.zig");
+const paths = @import("paths.zig");
 const userns = @import("userns.zig");
 
 pub const Error = error{ OutOfMemory, PathTooLong, Clone, Tmpfs, Attach, Populate, ReadOnly, PivotRoot, WorkingDirectory };
@@ -66,7 +69,7 @@ pub fn probe() bool {
 /// Enter new user and mount namespaces (userns.enter) and make every mount
 /// private.
 pub fn enter(identity: ?policy.Identity) error{ Unshare, IdMap, Private }!void {
-    try userns.enter(linux.CLONE.NEWNS, identity, false);
+    try userns.enter(linux.CLONE.NEWNS, identity);
     if (!ok(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0))) return error.Private;
 }
 
@@ -80,7 +83,15 @@ const Entry = struct {
     is_dir: bool = true,
     /// Target of a symbolic link at the path itself, recreated as a link.
     link: ?[]const u8 = null,
+
+    fn isGrant(self: Entry) bool {
+        return self.kind == .read_only or self.kind == .read_write or self.kind == .socket;
+    }
 };
+
+/// A path of the new root that holds a granted tree or, when `hidden`, the
+/// empty directory or file over a hidden path.
+const Mounted = struct { path: []const u8, hidden: bool };
 
 const AT_EMPTY_PATH: u32 = 0x1000;
 const AT_RECURSIVE: u32 = 0x8000;
@@ -123,15 +134,19 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
         .{ .paths = g.hidden, .kind = .hidden },
     };
     for (groups) |grp| for (grp.paths) |p| {
-        const path = normalize(p);
+        var path = normalize(p);
         if (path.len == 0 or path[0] != '/') continue;
+        if (grp.kind == .hidden) {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (paths.realpath(path, &buf)) |real| path = try arena.dupe(u8, real);
+        }
         try entries.append(arena, .{ .path = path, .kind = grp.kind });
     };
 
     // A grant of the whole root leaves nothing to hide but the hidden paths.
-    for (entries.items) |e| {
-        if ((e.kind == .read_only or e.kind == .read_write) and e.path.len == 1) return hideInPlace(arena, entries.items);
-    }
+    const in_place = for (entries.items) |e| {
+        if (e.isGrant() and e.path.len == 1) break true;
+    } else false;
 
     var old_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const old_cwd: ?[]const u8 = if (cwd == null) blk: {
@@ -151,7 +166,8 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
 
     // 1. Clone the granted trees from the current root.
     for (entries.items) |*e| {
-        if (e.kind != .read_only and e.kind != .read_write and e.kind != .socket) continue;
+        if (!e.isGrant()) continue;
+        if (in_place and !underHidden(entries.items, e.path)) continue;
         const z = try arena.dupeZ(u8, e.path);
         const ty = fileType(linux.AT.FDCWD, z, true) orelse continue;
         if (ty == linux.S.IFLNK) {
@@ -172,23 +188,25 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
     };
 
     // 2. The new root: a tmpfs attached over the current root.
-    const root = try newTmpfs("0755");
+    const root = if (in_place) try openRoot() else try newTmpfs("0755");
     defer _ = linux.close(root);
-    if (!ok(linux.move_mount(root, "", linux.AT.FDCWD, "/", .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-        return error.Attach;
+    if (!in_place and !attach(root, linux.AT.FDCWD, "/")) return error.Attach;
 
-    // Detached tmpfs holding the empty directory and file mounted over hidden paths.
-    var empties: i32 = -1;
-    defer if (empties >= 0) {
-        _ = linux.close(empties);
+    // The directories over hidden paths: read-only once every mount point
+    // inside them exists.
+    var covers: std.ArrayList(i32) = .empty;
+    defer for (covers.items) |fd| {
+        _ = linux.close(fd);
     };
 
-    var mounted: std.ArrayList([]const u8) = .empty;
+    var mounted: std.ArrayList(Mounted) = .empty;
+    if (in_place) try mounted.append(arena, .{ .path = "/", .hidden = false });
     for (entries.items) |*e| {
         // The root itself is the new tmpfs: list-only, it already lists
         // only the granted entries.
         if (e.path.len == 1) continue;
-        const covered = coveredBy(mounted.items, e.path);
+        // True when a granted tree already holds the path.
+        const covered = if (nearest(mounted.items, e.path)) |m| !m.hidden else false;
         const rel = try arena.dupeZ(u8, e.path[1..]);
         switch (e.kind) {
             .read_only, .read_write, .socket => {
@@ -204,9 +222,8 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
                     try mkdirParents(root, rel);
                     try makeMountPoint(root, rel, e.is_dir);
                 }
-                if (!ok(linux.move_mount(e.clone, "", root, rel, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-                    return error.Populate;
-                try mounted.append(arena, e.path);
+                if (!attach(e.clone, root, rel)) return error.Populate;
+                try mounted.append(arena, .{ .path = e.path, .hidden = false });
             },
             .list_only => {
                 if (covered) continue;
@@ -217,26 +234,24 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
                 if (!covered) continue;
                 const ty = fileType(root, rel, true) orelse continue;
                 if (ty == linux.S.IFLNK) continue;
-                if (empties < 0) empties = try newEmpties();
-                const is_dir = ty == linux.S.IFDIR;
-                const src: [*:0]const u8 = if (is_dir) "dir" else "file";
-                const rc = linux.syscall3(.open_tree, @intCast(empties), @intFromPtr(src), OPEN_TREE_CLONE | o_cloexec);
-                if (!ok(rc)) return error.Populate;
-                const cover: i32 = @intCast(rc);
-                defer _ = linux.close(cover);
-                try setAttr(cover, MOUNT_ATTR_RDONLY, false);
-                if (!ok(linux.move_mount(cover, "", root, rel, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-                    return error.Populate;
+                const cover = if (ty == linux.S.IFDIR) try newTmpfs("0555") else try newEmptyFile();
+                try covers.append(arena, cover);
+                if (!attach(cover, root, rel)) return error.Populate;
+                try mounted.append(arena, .{ .path = e.path, .hidden = true });
             },
         }
     }
+    for (covers.items) |fd| try setAttr(fd, MOUNT_ATTR_RDONLY, false);
 
     // 5. Read-only root, then pivot into it and drop the old root.
-    try setAttr(root, MOUNT_ATTR_RDONLY, false);
-    if (!ok(linux.fchdir(root))) return error.PivotRoot;
-    if (!ok(linux.pivot_root(".", "."))) return error.PivotRoot;
-    if (!ok(linux.umount2(".", MNT_DETACH))) return error.PivotRoot;
-    if (!ok(linux.chdir("/"))) return error.PivotRoot;
+    if (!in_place) {
+        try setAttr(root, MOUNT_ATTR_RDONLY, false);
+        if (!ok(linux.fchdir(root))) return error.PivotRoot;
+        if (!ok(linux.pivot_root(".", "."))) return error.PivotRoot;
+        if (!ok(linux.umount2(".", MNT_DETACH))) return error.PivotRoot;
+    }
+    // Also in place: the directory the process is in may be under a cover now.
+    if (!ok(linux.chdir("/"))) return error.WorkingDirectory;
 
     if (cwd) |p| {
         if (!ok(linux.chdir(p))) return error.WorkingDirectory;
@@ -249,40 +264,25 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
     }
 }
 
-/// Mount an empty read-only directory or file over each hidden path, in the
-/// current root.
-fn hideInPlace(arena: std.mem.Allocator, entries: []const Entry) Error!void {
-    var empties: i32 = -1;
-    defer if (empties >= 0) {
-        _ = linux.close(empties);
-    };
-    for (entries) |e| {
-        if (e.kind != .hidden) continue;
-        const z = try arena.dupeZ(u8, e.path);
-        const ty = fileType(linux.AT.FDCWD, z, true) orelse continue;
-        if (ty == linux.S.IFLNK) continue;
-        if (empties < 0) empties = try newEmpties();
-        const src: [*:0]const u8 = if (ty == linux.S.IFDIR) "dir" else "file";
-        const rc = linux.syscall3(.open_tree, @intCast(empties), @intFromPtr(src), OPEN_TREE_CLONE | o_cloexec);
-        if (!ok(rc)) return error.Populate;
-        const cover: i32 = @intCast(rc);
-        defer _ = linux.close(cover);
-        try setAttr(cover, MOUNT_ATTR_RDONLY, false);
-        if (!ok(linux.move_mount(cover, "", linux.AT.FDCWD, z, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-            return error.Populate;
-    }
+/// Move the detached mount `mount` onto `path` below `dir`.
+fn attach(mount: i32, dir: i32, path: [*:0]const u8) bool {
+    return ok(linux.move_mount(mount, "", dir, path, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false }));
 }
 
-/// A detached tmpfs with an empty directory "dir" (mode 0555) and an empty
-/// file "file" (mode 0444).
-fn newEmpties() Error!i32 {
+fn openRoot() Error!i32 {
+    const rc = linux.open("/", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    return if (ok(rc)) @intCast(rc) else error.Attach;
+}
+
+/// A detached mount of an empty file (mode 0444).
+fn newEmptyFile() Error!i32 {
     const mnt = try newTmpfs("0555");
-    errdefer _ = linux.close(mnt);
-    if (!ok(linux.mkdirat(mnt, "dir", 0o555))) return error.Tmpfs;
+    defer _ = linux.close(mnt);
     const f = linux.openat(mnt, "file", .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o444);
     if (!ok(f)) return error.Tmpfs;
     _ = linux.close(@intCast(f));
-    return mnt;
+    const rc = linux.syscall3(.open_tree, @intCast(mnt), @intFromPtr("file"), OPEN_TREE_CLONE | o_cloexec);
+    return if (ok(rc)) @intCast(rc) else error.Tmpfs;
 }
 
 /// fsopen("tmpfs") with root mode `mode`, created and mounted detached
@@ -314,12 +314,18 @@ fn fileType(dir: i32, path: [*:0]const u8, nofollow: bool) ?u32 {
     return @as(u32, stx.mode) & linux.S.IFMT;
 }
 
-/// True when `path` is one of `mounted` or below one of them.
-fn coveredBy(mounted: []const []const u8, path: []const u8) bool {
-    for (mounted) |m| {
-        if (std.mem.eql(u8, m, path)) return true;
-        if (path.len > m.len and std.mem.startsWith(u8, path, m) and path[m.len] == '/') return true;
+/// The deepest of `mounted` (shorter paths first) that holds `path`.
+fn nearest(mounted: []const Mounted, path: []const u8) ?Mounted {
+    var i = mounted.len;
+    while (i > 0) {
+        i -= 1;
+        if (paths.isUnder(path, mounted[i].path)) return mounted[i];
     }
+    return null;
+}
+
+fn underHidden(entries: []const Entry, path: []const u8) bool {
+    for (entries) |e| if (e.kind == .hidden and paths.isUnder(path, e.path)) return true;
     return false;
 }
 
@@ -356,13 +362,12 @@ fn normalize(p: []const u8) []const u8 {
 
 // ── tests ────────────────────────────────────────────────────────────
 
-test "coveredBy matches the path and paths below it, not siblings with the same prefix" {
-    const m = [_][]const u8{ "/usr", "/home/a" };
-    try std.testing.expect(coveredBy(&m, "/usr"));
-    try std.testing.expect(coveredBy(&m, "/usr/lib"));
-    try std.testing.expect(!coveredBy(&m, "/usrx"));
-    try std.testing.expect(!coveredBy(&m, "/home"));
-    try std.testing.expect(coveredBy(&m, "/home/a/b"));
+test "nearest finds the deepest mount that holds a path" {
+    const m = [_]Mounted{ .{ .path = "/home", .hidden = false }, .{ .path = "/home/a", .hidden = true }, .{ .path = "/home/a/own", .hidden = false } };
+    try std.testing.expect(nearest(&m, "/usr") == null);
+    try std.testing.expect(!nearest(&m, "/home/b").?.hidden);
+    try std.testing.expect(nearest(&m, "/home/a/x").?.hidden);
+    try std.testing.expect(!nearest(&m, "/home/a/own/x").?.hidden);
 }
 
 test "normalize drops trailing slashes" {

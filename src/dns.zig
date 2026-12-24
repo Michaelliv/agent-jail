@@ -66,6 +66,40 @@ pub const Table = struct {
 const TYPE_A: u16 = 1;
 const CLASS_IN: u16 = 1;
 
+/// The longest answer `answer` writes.
+pub const max_answer = 600;
+
+/// Queries over a stream: each message follows its length in 2 bytes. The
+/// reader appends what it received to `free()`, adds the count to `len` and
+/// calls `next` until it returns null.
+pub const Frames = struct {
+    len: usize = 0,
+    buf: [1024]u8 = undefined,
+
+    pub fn free(self: *Frames) []u8 {
+        return self.buf[self.len..];
+    }
+
+    /// The framed answer to the next complete query, written into `out`; null
+    /// when more bytes are needed. A query longer than the buffer is an error:
+    /// the connection cannot go on.
+    pub fn next(self: *Frames, table: *Table, out: *[2 + max_answer]u8) error{TooLong}!?[]const u8 {
+        while (self.len >= 2) {
+            const total = @as(usize, std.mem.readInt(u16, self.buf[0..2], .big)) + 2;
+            if (total > self.buf.len) return error.TooLong;
+            if (self.len < total) return null;
+            const answered = answer(table, self.buf[2..total], out[2..]);
+            std.mem.copyForwards(u8, self.buf[0 .. self.len - total], self.buf[total..self.len]);
+            self.len -= total;
+            if (answered) |n| {
+                std.mem.writeInt(u16, out[0..2], @intCast(n), .big);
+                return out[0 .. n + 2];
+            }
+        }
+        return null;
+    }
+};
+
 /// Build the answer to the query `q` into `out`; returns its length, or null
 /// for a packet that is not a query to answer.
 pub fn answer(table: *Table, q: []const u8, out: []u8) ?usize {
@@ -74,7 +108,8 @@ pub fn answer(table: *Table, q: []const u8, out: []u8) ?usize {
     if (flags & 0x8000 != 0) return null; // a response, not a query
     const qdcount = std.mem.readInt(u16, q[4..6], .big);
     if (qdcount != 1) return null;
-    // Question name: labels without compression.
+    // Question name: labels without compression. A label holds only visible
+    // ASCII and no dot, so the name in the PROXY header reads one way.
     var name_buf: [256]u8 = undefined;
     var name_len: usize = 0;
     var i: usize = 12;
@@ -89,6 +124,7 @@ pub fn answer(table: *Table, q: []const u8, out: []u8) ?usize {
             name_len += 1;
         }
         for (q[i .. i + l]) |ch| {
+            if (!std.ascii.isGraphical(ch) or ch == '.') return null;
             name_buf[name_len] = std.ascii.toLower(ch);
             name_len += 1;
         }
@@ -181,5 +217,45 @@ test "AAAA gets an empty answer; malformed packets get none" {
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, out[6..8], .big));
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, out[2..4], .big) & 0xf);
     try std.testing.expect(answer(&table, q[0..5], &out) == null);
+    const ql2 = buildQuery(&q, 1, "a\nb.example.org", TYPE_A);
+    try std.testing.expect(answer(&table, q[0..ql2], &out) == null);
     try std.testing.expectEqual(@as(usize, 0), table.names.items.len);
+}
+
+test "stream queries: split, joined and unanswered messages" {
+    var table = Table.init(std.testing.allocator);
+    defer table.deinit();
+    var out: [2 + max_answer]u8 = undefined;
+    var frames: Frames = .{};
+    // A message that gets no answer, then two queries in one read, the second cut short.
+    var bytes: [256]u8 = undefined;
+    var n: usize = 0;
+    std.mem.writeInt(u16, bytes[0..2], 3, .big);
+    n += 5;
+    for ([_][]const u8{ "a.test", "b.test" }) |name| {
+        const ql = buildQuery(bytes[n + 2 ..], 1, name, TYPE_A);
+        std.mem.writeInt(u16, bytes[n..][0..2], @intCast(ql), .big);
+        n += 2 + ql;
+    }
+    @memcpy(frames.free()[0 .. n - 1], bytes[0 .. n - 1]);
+    frames.len += n - 1;
+    const first_answer = (try frames.next(&table, &out)).?;
+    try std.testing.expectEqual(first_answer.len - 2, std.mem.readInt(u16, first_answer[0..2], .big));
+    try std.testing.expect(try frames.next(&table, &out) == null);
+    frames.free()[0] = bytes[n - 1];
+    frames.len += 1;
+    try std.testing.expect(try frames.next(&table, &out) != null);
+    try std.testing.expectEqual(@as(usize, 0), frames.len);
+    try std.testing.expectEqualStrings("b.test", table.names.items[1]);
+}
+
+test "a stream length that cannot fit is refused, up to the largest one" {
+    var table = Table.init(std.testing.allocator);
+    defer table.deinit();
+    var out: [2 + max_answer]u8 = undefined;
+    for ([_]u16{ 1023, 0xfffd, 0xfffe, 0xffff }) |length| {
+        var frames: Frames = .{ .len = 2 };
+        std.mem.writeInt(u16, frames.buf[0..2], length, .big);
+        try std.testing.expectError(error.TooLong, frames.next(&table, &out));
+    }
 }

@@ -2,7 +2,7 @@
 // the policy descriptor, stdio, and the PROXY header encoder and parser the reference proxy uses.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawn as spawnChild } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type JailPolicy, JailError, binaryPath, hostReport, probe, report, spawn } from "../src/index.ts";
@@ -77,7 +77,8 @@ describe("spawn", () => {
       stdio: ["ignore", "pipe", "inherit"],
     });
     const [out] = await Promise.all([collect(jailed.process.stdout), exitCode(jailed.process)]);
-    expect(out.trim()).toBe(`${scratch} value`);
+    // The shell names its directory without symbolic links; macOS reaches its temp folder through one.
+    expect(out.trim()).toBe(`${realpathSync(scratch)} value`);
   });
 
   test("file rules apply when the host has Landlock", async () => {
@@ -112,10 +113,24 @@ describe("spawn", () => {
   });
 });
 
+describe("a launcher that does not start", () => {
+  test("probe rejects with the reason", async () => {
+    // The binary's path is read at import, so another process sets it.
+    const script = `import { probe } from ${JSON.stringify(join(import.meta.dir, "../src/index.ts"))};
+      await probe({ files: { readOnly: [], readWrite: [] }, network: { mode: "open" }, require: "all" }).catch((e) => console.log(e.code));`;
+    const child = spawnChild(process.execPath, ["-e", script], { env: { ...process.env, AGENT_JAIL_BIN: join(scratch, "missing") }, stdio: ["ignore", "pipe", "inherit"] });
+    const [out] = await Promise.all([collect(child.stdout), exitCode(child)]);
+    expect(out.trim()).toBe("ENOENT");
+  });
+});
+
 describe("launcher input", () => {
   function runLauncher(args: string[], policyText: string): Promise<{ code: number | null; stderr: string; stdout: string }> {
     const child = spawnChild(binaryPath(), args, { stdio: ["ignore", "pipe", "pipe", "pipe"] });
-    (child.stdio[3] as NodeJS.WritableStream).end(policyText);
+    // The launcher may refuse its arguments and exit before it reads the policy, which breaks the pipe.
+    const policyPipe = child.stdio[3] as NodeJS.WritableStream;
+    policyPipe.on("error", () => {});
+    policyPipe.end(policyText);
     return Promise.all([exitCode(child), collect(child.stderr), collect(child.stdout)]).then(([code, stderr, stdout]) => ({ code, stderr, stdout }));
   }
 

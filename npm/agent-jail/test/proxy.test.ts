@@ -65,6 +65,24 @@ describe("reference proxy", () => {
     }
   });
 
+  test("a CONNECT request that arrives in pieces keeps its headers from the target", async () => {
+    const ep = await startReferenceProxy({ forward: true });
+    try {
+      if (!("tcp" in ep.proxy)) throw new Error("tcp proxy expected");
+      const sock = netConnect(ep.proxy.tcp.port, ep.proxy.tcp.host);
+      let got = "";
+      const done = new Promise<void>((resolve) => sock.on("data", (d) => ((got += d.toString("latin1")), got.includes("echo:hello") && resolve())));
+      sock.write(`CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\n`);
+      await Bun.sleep(50);
+      sock.write("Host: x\r\n\r\nhello");
+      await done;
+      sock.destroy();
+      expect(got).toBe("HTTP/1.1 200 Connection Established\r\n\r\necho:hello");
+    } finally {
+      await ep.close();
+    }
+  });
+
   test("without forward it records and replies", async () => {
     const ep = await startReferenceProxy({ reply: "ok\n" });
     try {

@@ -50,6 +50,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const paths = @import("paths.zig");
 
 pub const Error = error{
     PathTooLong,
@@ -123,10 +124,10 @@ pub fn renderProfile(arena: std.mem.Allocator, policy: Policy) Error![]const u8 
         try writeRule(arena, &buf, "allow", "file-write*", "/private/tmp");
         if (policy.tmpdir) |t| {
             var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
-            if (realpath(t, &resolved_buf)) |resolved| {
+            if (paths.realpath(t, &resolved_buf)) |resolved| {
                 if (!std.mem.eql(u8, resolved, "/private/tmp"))
                     try writeRule(arena, &buf, "allow", "file-write*", userTempFolder(resolved));
-            } else |_| {}
+            }
         }
         try buf.appendSlice(arena, writable_devices);
     }
@@ -171,17 +172,15 @@ pub fn renderProfile(arena: std.mem.Allocator, policy: Policy) Error![]const u8 
     return buf.toOwnedSlice(arena);
 }
 
-fn writeUnixSockets(arena: std.mem.Allocator, buf: *std.ArrayList(u8), paths: []const []const u8) Error!void {
-    {
-        for (paths) |p| {
-            var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
-            // Never silently drop a requested socket grant. The proxy must
-            // exist before spawning so symlinks resolve to the kernel's path.
-            const resolved = realpath(p, &resolved_buf) catch return error.InvalidSocketPath;
-            try buf.appendSlice(arena, "(allow network-outbound (remote unix-socket (literal ");
-            try writeQuoted(arena, buf, resolved);
-            try buf.appendSlice(arena, ")))\n");
-        }
+fn writeUnixSockets(arena: std.mem.Allocator, buf: *std.ArrayList(u8), sockets: []const []const u8) Error!void {
+    for (sockets) |p| {
+        var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+        // Never silently drop a requested socket grant. The socket must
+        // exist before spawning so symlinks resolve to the kernel's path.
+        const resolved = paths.realpath(p, &resolved_buf) orelse return error.InvalidSocketPath;
+        try buf.appendSlice(arena, "(allow network-outbound (remote unix-socket (literal ");
+        try writeQuoted(arena, buf, resolved);
+        try buf.appendSlice(arena, ")))\n");
     }
 }
 
@@ -221,7 +220,7 @@ const PathRule = struct {
 /// need a rule for a path that doesn't exist anyway.
 fn addRule(arena: std.mem.Allocator, rules: *std.ArrayList(PathRule), kind: @FieldType(PathRule, "kind"), path: []const u8) Error!void {
     var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const resolved = realpath(path, &resolved_buf) catch return;
+    const resolved = paths.realpath(path, &resolved_buf) orelse return;
     const owned = try arena.dupe(u8, resolved);
     errdefer arena.free(owned);
     try rules.append(arena, .{ .kind = kind, .path = owned });
@@ -252,23 +251,6 @@ fn writeQuoted(arena: std.mem.Allocator, buf: *std.ArrayList(u8), value: []const
     };
     try buf.append(arena, '"');
 }
-
-/// Resolve symlinks via realpath(3). Returns a slice into `out` of the
-/// resolved path (no trailing NUL).
-fn realpath(path: []const u8, out: *[std.fs.max_path_bytes]u8) ![]const u8 {
-    var pathz_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const pathz = std.fmt.bufPrintZ(&pathz_buf, "{s}", .{path}) catch return error.OutOfMemory;
-
-    const ret = c.realpath(pathz.ptr, out);
-    if (ret == null) return error.OutOfMemory;
-    var i: usize = 0;
-    while (i < out.len and out[i] != 0) : (i += 1) {}
-    return out[0..i];
-}
-
-const c = struct {
-    extern "c" fn realpath(path: [*:0]const u8, resolved: *[std.fs.max_path_bytes]u8) ?[*]u8;
-};
 
 // ── Tests ───────────────────────────────────────────────────────────
 

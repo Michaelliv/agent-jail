@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const argv = try init.minimal.args.toSlice(arena);
 
-    var parsed = Args.parse(arena, argv) catch |err| switch (err) {
+    const parsed = Args.parse(arena, argv) catch |err| switch (err) {
         error.HelpRequested => {
             try printUsage(stderr);
             return 0;
@@ -103,7 +103,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
 
-    if (pol) |p| return runPolicy(init.gpa, &parsed, p, stderr);
+    if (pol) |p| return runPolicy(init.gpa, arena, parsed, p, stderr);
 
     // --ro is enforced by Landlock (Linux) or the macOS Sandbox kext.
     // Without one of those, the kernel can't honor the read-only contract;
@@ -146,18 +146,21 @@ pub fn main(init: std.process.Init) !u8 {
         if (!parsed.best_effort) return 1;
     }
 
+    return launch(init.gpa, parsed, plan, .{}, stderr);
+}
+
+/// Set the paths' permissions, then run the command under `plan` and `report`.
+fn launch(gpa: std.mem.Allocator, parsed: Args.Parsed, plan: sandbox.Plan, report: probe.Report, stderr: *std.Io.Writer) !u8 {
     const ids: sandbox.Ids = .{
         .uid = parsed.uid orelse 0,
         .gid = parsed.gid orelse parsed.uid orelse 0,
     };
-
     sandbox.applyPermissions(parsed, ids) catch |err| {
         try stderr.print("agent-jail: applyPermissions failed: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return 1;
     };
-
-    return sandbox.spawnAndWait(init.gpa, parsed, ids, plan, .{}) catch |err| {
+    return sandbox.spawnAndWait(gpa, parsed, ids, plan, report) catch |err| {
         try stderr.print("agent-jail: spawn failed: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return 1;
@@ -167,7 +170,7 @@ pub fn main(init: std.process.Init) !u8 {
 /// Spawn under a policy from `--policy-fd` or the flags: the probe decides the
 /// mechanisms, and a limit no mechanism enforces stops the spawn under
 /// `require: "all"` or prints one warning line under "best-effort".
-fn runPolicy(gpa: std.mem.Allocator, parsed: *Args.Parsed, p: policy.Policy, stderr: *std.Io.Writer) !u8 {
+fn runPolicy(gpa: std.mem.Allocator, arena: std.mem.Allocator, flags: Args.Parsed, p: policy.Policy, stderr: *std.Io.Writer) !u8 {
     const host = probe.detect(p.network.limited());
     const report = probe.decide(host, p, probe.forcedMechanism());
     for (report.notEnforced()) |line| {
@@ -180,22 +183,14 @@ fn runPolicy(gpa: std.mem.Allocator, parsed: *Args.Parsed, p: policy.Policy, std
     try stderr.flush();
     if (report.notEnforced().len > 0 and p.require == .all) return 1;
 
-    var unix_sockets: std.ArrayList([]const u8) = .empty;
-    if (p.network == .proxy) {
-        const e = p.network.proxy;
-        if (e.proxy == .unix) try unix_sockets.append(gpa, e.proxy.unix);
-        try unix_sockets.appendSlice(gpa, e.unix_sockets);
-    }
-    defer unix_sockets.deinit(gpa);
-
+    var parsed = flags;
     parsed.rw = p.read_write;
     parsed.ro = p.read_only;
     parsed.list = p.list_only;
     parsed.hide = p.hidden;
     parsed.best_effort = p.require == .best_effort;
-    parsed.require = p.require;
     parsed.network = p.network;
-    parsed.unix_sockets = if (builtin.os.tag == .macos) unix_sockets.items else &.{};
+    parsed.unix_sockets = if (builtin.os.tag == .macos) try sandbox.reachableSockets(arena, p.network) else &.{};
     parsed.uid = null;
     parsed.gid = null;
     if (p.identity) |id| {
@@ -205,18 +200,7 @@ fn runPolicy(gpa: std.mem.Allocator, parsed: *Args.Parsed, p: policy.Policy, std
         }
     }
 
-    const plan = sandbox.pickPlanWith(parsed.*, host.pid_namespace);
-    const ids: sandbox.Ids = .{ .uid = parsed.uid orelse 0, .gid = parsed.gid orelse parsed.uid orelse 0 };
-    sandbox.applyPermissions(parsed.*, ids) catch |err| {
-        try stderr.print("agent-jail: applyPermissions failed: {s}\n", .{@errorName(err)});
-        try stderr.flush();
-        return 1;
-    };
-    return sandbox.spawnAndWait(gpa, parsed.*, ids, plan, report) catch |err| {
-        try stderr.print("agent-jail: spawn failed: {s}\n", .{@errorName(err)});
-        try stderr.flush();
-        return 1;
-    };
+    return launch(gpa, parsed, sandbox.pickPlanWith(parsed, host.pid_namespace), report, stderr);
 }
 
 /// Read descriptor `fd` to EOF (at most 1 MiB), then close it.
@@ -248,7 +232,8 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  --rw PATH              Sandbox may read+write under PATH. Created if
         \\                         missing, chmod'd to 0700, chown'd to --uid.
         \\  --ro PATH              Sandbox may read+execute under PATH.
-        \\                         Enforced by Landlock only.
+        \\                         Enforced by Landlock or the macOS Sandbox
+        \\                         kext.
         \\  --list PATH            Sandbox may open PATH as a directory handle
         \\                         and list entries, but cannot read any file
         \\                         under it. Typically `--list /` so runtimes
@@ -275,7 +260,7 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\any of these runs the flags as that policy, as with --policy-fd: the
         \\probe picks the mechanisms, and paths must be absolute):
         \\  --network MODE         open (default), none or proxy.
-        \\  --proxy ADDR        With proxy, required: the only destination,
+        \\  --proxy ADDR           With proxy, required: the only destination,
         \\                         a listener the caller owns: 127.0.0.1:PORT,
         \\                         [::1]:PORT or an absolute Unix socket path.
         \\  --dns MODE             With proxy, required: synthetic (names get

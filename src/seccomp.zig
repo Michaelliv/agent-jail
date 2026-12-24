@@ -6,10 +6,13 @@
 //!   - a foreign system-call architecture (and the x32 ABI) ends the process;
 //!   - io_uring_setup/enter/register fail with ENOSYS (io_uring opens
 //!     connections without connect(2)); programs fall back to plain calls;
-//!   - socket(): Unix and netlink-route sockets pass; IPv4/IPv6 stream
-//!     sockets pass only for protocol 0 or TCP; IPv4/IPv6 datagram sockets go
-//!     to the handler, which hands back a Unix seqpacket socket (so no real
-//!     UDP socket ever exists in the tree); every other family or type fails;
+//!   - socket(): Unix stream and seqpacket sockets and netlink-route sockets
+//!     pass; datagram sockets (IPv4, IPv6 and Unix) go to the handler, which
+//!     hands back a Unix seqpacket socket, so no socket of the tree honors a
+//!     destination address in sendto, sendmsg or sendmmsg; IPv4/IPv6 stream
+//!     sockets (protocol 0 or TCP) go to the handler, which hands back one
+//!     that cannot listen; every other family or type fails;
+//!   - socketpair(): only Unix stream and seqpacket pairs pass;
 //!   - connect, bind and listen go to the handler;
 //!   - sendto with a destination address goes to the handler; sendto,
 //!     sendmsg and sendmmsg with MSG_FASTOPEN fail (TCP Fast Open connects
@@ -20,8 +23,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const SECCOMP = linux.SECCOMP;
-
-pub const implemented = true;
 
 // ── classic BPF ─────────────────────────────────────────────────────
 
@@ -90,6 +91,7 @@ const AF_NETLINK = 16;
 const SOCK_STREAM = 1;
 const SOCK_DGRAM = 2;
 const SOCK_RAW = 3;
+const SOCK_SEQPACKET = 5;
 const IPPROTO_TCP = 6;
 const NETLINK_ROUTE = 0;
 const MSG_FASTOPEN: u32 = 0x20000000;
@@ -98,7 +100,7 @@ fn sysNr(comptime name: []const u8) u32 {
     return @intCast(@intFromEnum(@field(linux.SYS, name)));
 }
 
-pub const max_filter_len = 64;
+pub const max_filter_len = 96;
 
 /// The static filter for the native architecture. `out` must hold
 /// `max_filter_len` instructions; returns the used prefix.
@@ -125,6 +127,7 @@ pub fn buildFilter(out: *[max_filter_len]SockFilter) []const SockFilter {
     b.onNr(sysNr("bind"), L.notify);
     b.onNr(sysNr("listen"), L.notify);
     b.onNr(sysNr("socket"), L.socket);
+    b.onNr(sysNr("socketpair"), L.socketpair);
     b.onNr(sysNr("sendto"), L.sendto);
     b.onNr(sysNr("sendmsg"), L.sendmsg);
     b.onNr(sysNr("sendmmsg"), L.sendmmsg);
@@ -133,8 +136,8 @@ pub fn buildFilter(out: *[max_filter_len]SockFilter) []const SockFilter {
     // socket(family, type, protocol)
     b.place(L.socket);
     b.emit(stmt(BPF_LD | BPF_W | BPF_ABS, offArgLow(0)));
-    b.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 1));
-    b.emit(stmt(BPF_RET | BPF_K, RET_ALLOW));
+    b.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 0, 6));
+    b.emitUnixType(RET_NOTIFY);
     b.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 4));
     b.emit(stmt(BPF_LD | BPF_W | BPF_ABS, offArgLow(2)));
     b.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, NETLINK_ROUTE, 0, 1));
@@ -151,10 +154,17 @@ pub fn buildFilter(out: *[max_filter_len]SockFilter) []const SockFilter {
     b.emit(stmt(BPF_LD | BPF_W | BPF_ABS, offArgLow(2)));
     b.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
     b.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_TCP, 0, 1));
-    b.emit(stmt(BPF_RET | BPF_K, RET_ALLOW));
+    b.emit(stmt(BPF_RET | BPF_K, RET_NOTIFY));
     b.emit(stmt(BPF_RET | BPF_K, retErrno(.PROTONOSUPPORT)));
     b.emit(stmt(BPF_RET | BPF_K, retErrno(.ACCES)));
     b.emit(stmt(BPF_RET | BPF_K, retErrno(.AFNOSUPPORT)));
+
+    // socketpair(family, type, protocol, fds)
+    b.place(L.socketpair);
+    b.emit(stmt(BPF_LD | BPF_W | BPF_ABS, offArgLow(0)));
+    b.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0));
+    b.emit(stmt(BPF_RET | BPF_K, retErrno(.AFNOSUPPORT)));
+    b.emitUnixType(retErrno(.SOCKTNOSUPPORT));
 
     // sendto(fd, buf, len, flags, dest_addr, addrlen)
     b.place(L.sendto);
@@ -191,7 +201,7 @@ pub fn buildFilter(out: *[max_filter_len]SockFilter) []const SockFilter {
     return out[0..b.len];
 }
 
-const Label = enum(u8) { socket, sendto, sendmsg, sendmmsg, notify, enosys };
+const Label = enum(u8) { socket, socketpair, sendto, sendmsg, sendmmsg, notify, enosys };
 
 /// Emits instructions and resolves forward jumps to labelled blocks. Every
 /// `onNr` is a `jeq nr, <label>` whose true-offset is patched in `resolve`.
@@ -205,6 +215,18 @@ const Builder = struct {
     fn emit(self: *Builder, ins: SockFilter) void {
         self.buf[self.len] = ins;
         self.len += 1;
+    }
+
+    /// Six instructions on argument 1, a Unix socket's type: `datagram` is the
+    /// answer for datagram sockets (the kernel makes SOCK_RAW one), stream
+    /// and seqpacket sockets pass.
+    fn emitUnixType(self: *Builder, datagram: u32) void {
+        self.emit(stmt(BPF_LD | BPF_W | BPF_ABS, offArgLow(1)));
+        self.emit(stmt(BPF_ALU | BPF_AND | BPF_K, 0xf));
+        self.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, SOCK_DGRAM, 1, 0));
+        self.emit(jump(BPF_JMP | BPF_JEQ | BPF_K, SOCK_RAW, 0, 1));
+        self.emit(stmt(BPF_RET | BPF_K, datagram));
+        self.emit(stmt(BPF_RET | BPF_K, RET_ALLOW));
     }
 
     fn onNr(self: *Builder, nr: u32, label: Label) void {
@@ -358,18 +380,26 @@ test "the filter refuses, traps and passes the calls of the design" {
     try T.expectEqual(RET_NOTIFY, evaluate(prog, call("listen", .{ 3, 8, 0, 0, 0, 0 })));
     // socket()
     try T.expectEqual(RET_ALLOW, evaluate(prog, call("socket", .{ AF_UNIX, SOCK_STREAM, 0, 0, 0, 0 })));
-    try T.expectEqual(RET_ALLOW, evaluate(prog, call("socket", .{ AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK_CLOEXEC, 0, 0, 0, 0 })));
-    try T.expectEqual(RET_ALLOW, evaluate(prog, call("socket", .{ AF_INET, SOCK_STREAM, 0, 0, 0, 0 })));
-    try T.expectEqual(RET_ALLOW, evaluate(prog, call("socket", .{ AF_INET6, SOCK_STREAM | SOCK_NONBLOCK_CLOEXEC, IPPROTO_TCP, 0, 0, 0 })));
+    try T.expectEqual(RET_ALLOW, evaluate(prog, call("socket", .{ AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK_CLOEXEC, 0, 0, 0, 0 })));
+    try T.expectEqual(RET_NOTIFY, evaluate(prog, call("socket", .{ AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK_CLOEXEC, 0, 0, 0, 0 })));
+    try T.expectEqual(RET_NOTIFY, evaluate(prog, call("socket", .{ AF_UNIX, SOCK_RAW, 0, 0, 0, 0 })));
+    try T.expectEqual(RET_NOTIFY, evaluate(prog, call("socket", .{ AF_INET, SOCK_STREAM, 0, 0, 0, 0 })));
+    try T.expectEqual(RET_NOTIFY, evaluate(prog, call("socket", .{ AF_INET6, SOCK_STREAM | SOCK_NONBLOCK_CLOEXEC, IPPROTO_TCP, 0, 0, 0 })));
     try T.expectEqual(retErrno(.PROTONOSUPPORT), evaluate(prog, call("socket", .{ AF_INET, SOCK_STREAM, 132, 0, 0, 0 }))); // SCTP
     try T.expectEqual(retErrno(.PROTONOSUPPORT), evaluate(prog, call("socket", .{ AF_INET, SOCK_STREAM, 262, 0, 0, 0 }))); // MPTCP
     try T.expectEqual(RET_NOTIFY, evaluate(prog, call("socket", .{ AF_INET, SOCK_DGRAM, 0, 0, 0, 0 })));
     try T.expectEqual(RET_NOTIFY, evaluate(prog, call("socket", .{ AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK_CLOEXEC, 17, 0, 0, 0 })));
     try T.expectEqual(retErrno(.ACCES), evaluate(prog, call("socket", .{ AF_INET, SOCK_RAW, 1, 0, 0, 0 })));
-    try T.expectEqual(retErrno(.ACCES), evaluate(prog, call("socket", .{ AF_INET6, 5, 0, 0, 0, 0 }))); // SOCK_SEQPACKET
+    try T.expectEqual(retErrno(.ACCES), evaluate(prog, call("socket", .{ AF_INET6, SOCK_SEQPACKET, 0, 0, 0, 0 })));
     try T.expectEqual(retErrno(.AFNOSUPPORT), evaluate(prog, call("socket", .{ 17, SOCK_RAW, 0x300, 0, 0, 0 }))); // AF_PACKET
     try T.expectEqual(RET_ALLOW, evaluate(prog, call("socket", .{ AF_NETLINK, SOCK_RAW, NETLINK_ROUTE, 0, 0, 0 })));
     try T.expectEqual(retErrno(.AFNOSUPPORT), evaluate(prog, call("socket", .{ AF_NETLINK, SOCK_RAW, 12, 0, 0, 0 }))); // netfilter
+    // socketpair()
+    try T.expectEqual(RET_ALLOW, evaluate(prog, call("socketpair", .{ AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK_CLOEXEC, 0, 0x1000, 0, 0 })));
+    try T.expectEqual(RET_ALLOW, evaluate(prog, call("socketpair", .{ AF_UNIX, SOCK_SEQPACKET, 0, 0x1000, 0, 0 })));
+    try T.expectEqual(retErrno(.SOCKTNOSUPPORT), evaluate(prog, call("socketpair", .{ AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK_CLOEXEC, 0, 0x1000, 0, 0 })));
+    try T.expectEqual(retErrno(.SOCKTNOSUPPORT), evaluate(prog, call("socketpair", .{ AF_UNIX, SOCK_RAW, 0, 0x1000, 0, 0 })));
+    try T.expectEqual(retErrno(.AFNOSUPPORT), evaluate(prog, call("socketpair", .{ 30, SOCK_STREAM, 0, 0x1000, 0, 0 }))); // AF_TIPC
     // sendto / sendmsg / sendmmsg
     try T.expectEqual(RET_ALLOW, evaluate(prog, call("sendto", .{ 3, 0x1000, 10, 0, 0, 0 })));
     try T.expectEqual(RET_NOTIFY, evaluate(prog, call("sendto", .{ 3, 0x1000, 10, 0, 0x7fff_0000_1000, 16 })));

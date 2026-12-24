@@ -28,8 +28,6 @@ const policy = @import("policy.zig");
 const userns = @import("userns.zig");
 const handler = @import("handler.zig");
 
-pub const implemented = true;
-
 pub const ProbeResult = struct {
     namespaces: bool = false,
     redirect: bool = false,
@@ -64,7 +62,7 @@ pub const Error = error{ Unshare, IdMap, Loopback, Route, Nftables, Listen, Moun
 /// unshare(user + network [+ mount]) and write the id maps (userns.enter).
 pub fn enterNamespaces(identity: ?policy.Identity, mount: bool) Error!void {
     const flags: usize = linux.CLONE.NEWNET | (if (mount) @as(usize, linux.CLONE.NEWNS) else 0);
-    userns.enter(flags, identity, false) catch |err| return switch (err) {
+    userns.enter(flags, identity) catch |err| return switch (err) {
         error.Unshare => error.Unshare,
         error.IdMap => error.IdMap,
     };
@@ -92,14 +90,6 @@ const Ifreq = extern struct {
     flags: u16,
     pad: [22]u8,
 };
-
-fn writeFile(path: [*:0]const u8, contents: []const u8) !void {
-    const fd_rc = linux.open(path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.Open;
-    const fd: i32 = @intCast(fd_rc);
-    defer _ = linux.close(fd);
-    if (linux.errno(linux.write(fd, contents.ptr, contents.len)) != .SUCCESS) return error.Write;
-}
 
 // ── child side ──────────────────────────────────────────────────────
 
@@ -142,22 +132,21 @@ pub fn setupChild(cfg: ChildConfig) Error!Listeners {
     if (e) |ep| {
         if (ep.proxy == .tcp) {
             const t = ep.proxy.tcp;
-            const ip: netaddr.Ip = if (t.isIpv6()) .{ .v6 = true, .bytes = [_]u8{0} ** 15 ++ [_]u8{1}, .port = t.port } else netaddr.Ip.v4(127, 0, 0, 1, t.port);
-            l.add(try listenOn(ip, linux.SOCK.STREAM), .proxy);
+            l.add(try listenOn(netaddr.Ip.loopback(t.isIpv6(), t.port), linux.SOCK.STREAM), .proxy);
         }
         if (cfg.redirect) {
-            const r4 = try listenOn(netaddr.Ip.v4(127, 0, 0, 1, 0), linux.SOCK.STREAM);
+            const r4 = try listenOn(netaddr.Ip.loopback(false, 0), linux.SOCK.STREAM);
             l.add(r4, .redirect);
             var port6: u16 = 0;
-            if (listenOn(.{ .v6 = true, .bytes = [_]u8{0} ** 15 ++ [_]u8{1}, .port = 0 }, linux.SOCK.STREAM)) |r6| {
+            if (listenOn(netaddr.Ip.loopback(true, 0), linux.SOCK.STREAM)) |r6| {
                 l.add(r6, .redirect);
                 port6 = localPort(r6);
             } else |_| {}
             try installRedirect(localPort(r4), port6);
         }
         if (ep.dns == .synthetic) {
-            l.add(try listenOn(netaddr.Ip.v4(127, 0, 0, 1, 53), linux.SOCK.DGRAM), .dns_udp);
-            l.add(try listenOn(netaddr.Ip.v4(127, 0, 0, 1, 53), linux.SOCK.STREAM), .dns_tcp);
+            l.add(try listenOn(netaddr.Ip.loopback(false, 53), linux.SOCK.DGRAM), .dns_udp);
+            l.add(try listenOn(netaddr.Ip.loopback(false, 53), linux.SOCK.STREAM), .dns_tcp);
         }
     }
     if (!cfg.in_user_namespace) {
@@ -185,13 +174,7 @@ fn listenOn(ip: netaddr.Ip, ty: u32) Error!i32 {
 }
 
 fn localPort(s: i32) u16 {
-    var sa: [128]u8 align(8) = undefined;
-    var sl: linux.socklen_t = sa.len;
-    if (linux.errno(linux.getsockname(s, @ptrCast(&sa), &sl)) != .SUCCESS) return 0;
-    return switch (netaddr.parse(sa[0..sl])) {
-        .ip => |ip| ip.port,
-        else => 0,
-    };
+    return if (handler.localIp(s)) |ip| ip.port else 0;
 }
 
 /// Mount a file holding "nameserver 127.0.0.1" over /etc/resolv.conf: a
@@ -505,11 +488,6 @@ fn exprCmp(m: *Msg, op: u32, value: []const u8) void {
 
 // ── relay ───────────────────────────────────────────────────────────
 
-pub const RelayConfig = struct {
-    proxy_tcp: ?netaddr.Ip = null,
-    proxy_unix: ?[]const u8 = null,
-};
-
 /// One direction of a joined pair: src -> pipe -> dst.
 const Half = struct {
     src: i32,
@@ -526,23 +504,17 @@ const Pair = struct {
     b: Half,
 };
 
-const DnsTcp = struct {
-    fd: i32,
-    len: usize = 0,
-    buf: [1024]u8 = undefined,
-};
-
 const max_pairs = 512;
 
 pub const Relay = struct {
     gpa: std.mem.Allocator,
-    cfg: RelayConfig,
+    cfg: handler.Config,
     listeners: Listeners,
     names: dns.Table,
     pairs: std.ArrayList(*Pair) = .empty,
-    dns_tcp: std.ArrayList(*DnsTcp) = .empty,
+    dns_tcp: std.ArrayList(*handler.DnsConn) = .empty,
 
-    pub fn init(gpa: std.mem.Allocator, cfg: RelayConfig, listeners: Listeners) Relay {
+    pub fn init(gpa: std.mem.Allocator, cfg: handler.Config, listeners: Listeners) Relay {
         for (listeners.fds[0..listeners.len]) |fd| _ = linux.fcntl(fd, linux.F.SETFL, @as(u32, @bitCast(linux.O{ .NONBLOCK = true })));
         return .{ .gpa = gpa, .cfg = cfg, .listeners = listeners, .names = dns.Table.init(gpa) };
     }
@@ -561,7 +533,7 @@ pub const Relay = struct {
 
     /// Serve until the child `child` exits; returns its wait status.
     pub fn run(self: *Relay, child: i32) u32 {
-        const max_fds = max_listeners + max_pairs * 4 + 256;
+        const max_fds = max_listeners + max_pairs * 4 + handler.max_dns_conns;
         const pfds = self.gpa.alloc(linux.pollfd, max_fds + 1) catch return waitBlocking(child);
         defer self.gpa.free(pfds);
         const children = handler.watchChildren();
@@ -598,7 +570,7 @@ pub const Relay = struct {
             while (i > 0) {
                 i -= 1;
                 if (pfds[dns_base + i].revents == 0) continue;
-                if (!self.serveDnsTcp(self.dns_tcp.items[i])) {
+                if (!self.dns_tcp.items[i].serve(&self.names)) {
                     const d = self.dns_tcp.orderedRemove(i);
                     _ = linux.close(d.fd);
                     self.gpa.destroy(d);
@@ -636,7 +608,7 @@ pub const Relay = struct {
             _ = linux.close(inner);
             return;
         }
-        const outer = self.connectProxy();
+        const outer = handler.connectProxy(self.cfg);
         if (outer < 0) {
             _ = linux.close(inner);
             return;
@@ -647,11 +619,10 @@ pub const Relay = struct {
                 _ = linux.close(outer);
                 return;
             };
-            var src = netaddr.Ip.v4(127, 0, 0, 1, 0);
-            if (peerIp(inner)) |p| src = p;
+            const src = peerIp(inner) orelse netaddr.Ip.loopback(false, 0);
             var hdr: [proxyv2.max_len]u8 = undefined;
             const hl = proxyv2.encode(&hdr, src, dst, self.names.nameFor(dst), null);
-            if (linux.errno(linux.write(outer, &hdr, hl)) != .SUCCESS) {
+            if (!handler.writeAll(outer, hdr[0..hl])) {
                 _ = linux.close(inner);
                 _ = linux.close(outer);
                 return;
@@ -663,36 +634,7 @@ pub const Relay = struct {
         };
     }
 
-    fn connectProxy(self: *Relay) i32 {
-        if (self.cfg.proxy_tcp) |ep| {
-            const family: u32 = if (ep.v6) linux.AF.INET6 else linux.AF.INET;
-            const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-            if (linux.errno(rc) != .SUCCESS) return -1;
-            const s: i32 = @intCast(rc);
-            var sa: [128]u8 align(8) = undefined;
-            const sl = ep.toSockaddr(&sa);
-            if (linux.errno(linux.connect(s, &sa, sl)) != .SUCCESS) {
-                _ = linux.close(s);
-                return -1;
-            }
-            return s;
-        }
-        const path = self.cfg.proxy_unix orelse return -1;
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-        if (linux.errno(rc) != .SUCCESS) return -1;
-        const s: i32 = @intCast(rc);
-        var sa: [128]u8 align(8) = undefined;
-        const sl = netaddr.unixSockaddr(path, &sa) orelse {
-            _ = linux.close(s);
-            return -1;
-        };
-        if (linux.errno(linux.connect(s, &sa, sl)) != .SUCCESS) {
-            _ = linux.close(s);
-            return -1;
-        }
-        return s;
-    }
-
+    /// Relay between `x` and `y`; on an error both stay the caller's to close.
     fn join(self: *Relay, x: i32, y: i32) !void {
         const nb: u32 = @bitCast(linux.O{ .NONBLOCK = true });
         _ = linux.fcntl(x, linux.F.SETFL, nb);
@@ -700,12 +642,15 @@ pub const Relay = struct {
         var p1: [2]i32 = undefined;
         var p2: [2]i32 = undefined;
         if (linux.errno(linux.pipe2(&p1, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.Pipe;
-        if (linux.errno(linux.pipe2(&p2, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) {
-            _ = linux.close(p1[0]);
-            _ = linux.close(p1[1]);
-            return error.Pipe;
-        }
+        errdefer for (p1) |fd| {
+            _ = linux.close(fd);
+        };
+        if (linux.errno(linux.pipe2(&p2, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.Pipe;
+        errdefer for (p2) |fd| {
+            _ = linux.close(fd);
+        };
         const pair = try self.gpa.create(Pair);
+        errdefer self.gpa.destroy(pair);
         pair.* = .{
             .a = .{ .src = x, .dst = y, .pipe_r = p1[0], .pipe_w = p1[1] },
             .b = .{ .src = y, .dst = x, .pipe_r = p2[0], .pipe_w = p2[1] },
@@ -729,7 +674,7 @@ pub const Relay = struct {
         var fl: linux.socklen_t = from.len;
         const rc = linux.recvfrom(fd, &q, q.len, 0, @ptrCast(&from), &fl);
         if (linux.errno(rc) != .SUCCESS) return;
-        var out: [600]u8 = undefined;
+        var out: [dns.max_answer]u8 = undefined;
         const len = dns.answer(&self.names, q[0..rc], &out) orelse return;
         _ = linux.sendto(fd, &out, len, 0, @ptrCast(&from), fl);
     }
@@ -738,38 +683,19 @@ pub const Relay = struct {
         const rc = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
         if (linux.errno(rc) != .SUCCESS) return;
         const fd: i32 = @intCast(rc);
-        if (self.dns_tcp.items.len >= 256) {
+        if (self.dns_tcp.items.len >= handler.max_dns_conns) {
             _ = linux.close(fd);
             return;
         }
-        const d = self.gpa.create(DnsTcp) catch {
+        const d = self.gpa.create(handler.DnsConn) catch {
             _ = linux.close(fd);
             return;
         };
-        d.* = .{ .fd = fd };
+        d.* = .{ .fd = fd, .stream = true };
         self.dns_tcp.append(self.gpa, d) catch {
             self.gpa.destroy(d);
             _ = linux.close(fd);
         };
-    }
-
-    fn serveDnsTcp(self: *Relay, d: *DnsTcp) bool {
-        const rc: isize = @bitCast(linux.read(d.fd, d.buf[d.len..].ptr, d.buf.len - d.len));
-        if (rc <= 0) return rc < 0 and linux.errno(@bitCast(rc)) == .AGAIN;
-        d.len += @intCast(rc);
-        while (d.len >= 2) {
-            const qlen = std.mem.readInt(u16, d.buf[0..2], .big);
-            if (qlen + 2 > d.buf.len) return false;
-            if (d.len < qlen + 2) break;
-            var framed: [602]u8 = undefined;
-            if (dns.answer(&self.names, d.buf[2 .. 2 + qlen], framed[2..])) |len| {
-                std.mem.writeInt(u16, framed[0..2], @intCast(len), .big);
-                _ = linux.write(d.fd, &framed, len + 2);
-            }
-            std.mem.copyForwards(u8, d.buf[0 .. d.len - qlen - 2], d.buf[qlen + 2 .. d.len]);
-            d.len -= qlen + 2;
-        }
-        return true;
     }
 };
 

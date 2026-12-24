@@ -6,27 +6,34 @@
 //! decides on that copy, makes the connection itself and installs its socket
 //! over the caller's descriptor (SECCOMP_IOCTL_NOTIF_ADDFD), so a thread that
 //! rewrites the address or swaps the descriptor during the check changes
-//! nothing. Decisions, per call:
+//! nothing. bind, listen and sendto may continue, because no socket the tree
+//! creates itself reaches anything: its datagram sockets are Unix seqpacket
+//! sockets, which ignore a destination address, and its TCP sockets are parked
+//! on a loopback port where the kernel refuses to let them listen (`park`), so
+//! a descriptor swapped during a listen gains nothing. Decisions, per call:
 //!
+//!   socket, datagram                    -> a Unix seqpacket socket
+//!   socket, TCP                         -> a parked TCP socket
 //!   connect, TCP socket:
 //!     the proxy                      -> connect there, no header
-//!     loopback port bound in this tree  -> connect there (dev servers)
+//!     loopback address and port bound in this tree -> connect there (dev
+//!                                          servers)
 //!     port 53, dns "synthetic"          -> a socket to the handler's resolver
 //!     anything else, redirect on        -> connect to the proxy, write the
 //!                                          PROXY v2 header (destination, name
 //!                                          of a synthetic address, pid)
 //!     anything else, redirect off       -> ECONNREFUSED, recorded
-//!   connect, datagram socket (the filter hands out Unix seqpacket sockets for
-//!   every IPv4/IPv6 datagram socket):
+//!   connect, datagram socket:
 //!     port 53, dns "synthetic"          -> a socket to the handler's resolver
 //!     anything else                     -> EACCES, recorded as udp
-//!   connect, Unix socket: the proxy's or a listed path -> connect there;
-//!     anything else (abstract names included) -> EACCES, recorded as unix
+//!   connect, Unix socket: the proxy's or a listed path -> connect to the
+//!     socket that path named at launch, stream or seqpacket; anything else
+//!     (abstract names included) -> EACCES, recorded as unix
 //!   bind, TCP: with allowLoopbackListen, bind a fresh socket on loopback
 //!     (0.0.0.0 and :: become 127.0.0.1 and ::1) and install it; else EACCES
 //!   listen, TCP: allowed only on a socket bound to loopback
-//!   sendto with an address: TCP (the address is ignored) and Unix paths pass;
-//!     IPv4/IPv6 datagrams are refused and recorded
+//!   sendto with an address: TCP and netlink pass; IPv4, IPv6 and Unix
+//!     destinations are refused and recorded
 //!
 //! The handler runs as the sandbox's uid for file access (euid and fsuid) but
 //! keeps real and saved uid 0 when started as root, so the sandboxed processes
@@ -39,12 +46,28 @@ const netaddr = @import("netaddr.zig");
 const dns = @import("dns.zig");
 const proxyv2 = @import("proxyv2.zig");
 const policy = @import("policy.zig");
+const paths = @import("paths.zig");
+
+/// A Unix socket the policy allows.
+pub const UnixSocket = struct {
+    /// The path as the policy names it, which is what a process connects to.
+    path: []const u8,
+    /// The path with its symbolic links resolved before the command started.
+    real: []const u8,
+
+    fn resolve(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!UnixSocket {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real = paths.realpath(path, &buf) orelse return .{ .path = path, .real = path };
+        return .{ .path = path, .real = try arena.dupe(u8, real) };
+    }
+};
+
+pub const Proxy = union(enum) { tcp: netaddr.Ip, unix: UnixSocket };
 
 pub const Config = struct {
-    proxy_tcp: ?netaddr.Ip = null,
-    proxy_unix: ?[]const u8 = null,
-    /// Unix socket paths that may be connected (the proxy's included).
-    unix_allowed: []const []const u8 = &.{},
+    proxy: ?Proxy = null,
+    /// Unix sockets that may be connected besides the proxy's.
+    unix_allowed: []const UnixSocket = &.{},
     redirect: bool = false,
     dns_synthetic: bool = false,
     allow_listen: bool = false,
@@ -52,19 +75,20 @@ pub const Config = struct {
     /// SECCOMP_ADDFD_FLAG_SEND is available.
     addfd_send: bool = false,
 
-    pub fn fromNetwork(n: policy.Network, refused_fd: ?i32, addfd_send: bool) Config {
+    /// Call it before the command starts: a socket path is resolved here, once,
+    /// so the command cannot point it at another socket afterwards.
+    pub fn fromNetwork(arena: std.mem.Allocator, n: policy.Network, refused_fd: ?i32, addfd_send: bool) error{OutOfMemory}!Config {
         var c: Config = .{ .refused_fd = refused_fd, .addfd_send = addfd_send };
         switch (n) {
             .open, .none => {},
             .proxy => |e| {
-                switch (e.proxy) {
-                    .tcp => |t| c.proxy_tcp = if (t.isIpv6())
-                        .{ .v6 = true, .bytes = [_]u8{0} ** 15 ++ [_]u8{1}, .port = t.port }
-                    else
-                        netaddr.Ip.v4(127, 0, 0, 1, t.port),
-                    .unix => |u| c.proxy_unix = u,
-                }
-                c.unix_allowed = e.unix_sockets;
+                c.proxy = switch (e.proxy) {
+                    .tcp => |t| .{ .tcp = netaddr.Ip.loopback(t.isIpv6(), t.port) },
+                    .unix => |u| .{ .unix = try UnixSocket.resolve(arena, u) },
+                };
+                const allowed = try arena.alloc(UnixSocket, e.unix_sockets.len);
+                for (e.unix_sockets, allowed) |p, *s| s.* = try UnixSocket.resolve(arena, p);
+                c.unix_allowed = allowed;
                 c.redirect = e.redirect;
                 c.dns_synthetic = e.dns == .synthetic;
                 c.allow_listen = e.allow_loopback_listen;
@@ -74,23 +98,46 @@ pub const Config = struct {
     }
 };
 
-const DnsConn = struct {
+/// A non-blocking socket on which name queries arrive.
+pub const DnsConn = struct {
     fd: i32,
-    /// TCP-style framing (2-byte length prefix) on a stream socket; else one
-    /// query per seqpacket message.
+    /// Length-prefixed queries on a stream socket; else one query per
+    /// seqpacket message.
     stream: bool,
-    len: usize = 0,
-    buf: [1024]u8 = undefined,
+    frames: dns.Frames = .{},
+
+    /// Read once and answer what is complete; false when the connection
+    /// should be dropped.
+    pub fn serve(self: *DnsConn, names: *dns.Table) bool {
+        var q: [1024]u8 = undefined;
+        const into = if (self.stream) self.frames.free() else &q;
+        const rc: isize = @bitCast(linux.read(self.fd, into.ptr, into.len));
+        if (rc <= 0) return rc < 0 and linux.errno(@bitCast(rc)) == .AGAIN;
+        var out: [2 + dns.max_answer]u8 = undefined;
+        if (!self.stream) {
+            const len = dns.answer(names, q[0..@intCast(rc)], &out) orelse return true;
+            _ = linux.write(self.fd, &out, len);
+            return true;
+        }
+        self.frames.len += @intCast(rc);
+        while (self.frames.next(names, &out) catch return false) |framed| {
+            if (!writeAll(self.fd, framed)) return false;
+        }
+        return true;
+    }
 };
 
-const max_dns_conns = 256;
+pub const max_dns_conns = 256;
 
 pub const Handler = struct {
     gpa: std.mem.Allocator,
     listener: i32,
     cfg: Config,
     names: dns.Table,
-    bound_ports: std.AutoHashMapUnmanaged(u16, void) = .empty,
+    /// Loopback addresses, with their port, the handler bound for the tree.
+    /// The whole address counts: a service of the host may hold the same port
+    /// on another loopback address.
+    bound: std.AutoHashMapUnmanaged(netaddr.Ip, void) = .empty,
     /// Inodes of the loopback TCP sockets the handler bound for the tree;
     /// listen is allowed only on these (a bound socket is not yet listed in
     /// /proc/net/tcp, and listen on an unbound socket would bind 0.0.0.0).
@@ -100,18 +147,25 @@ pub const Handler = struct {
     /// socket stays a real TCP socket (resolvers read its addresses and set
     /// TCP options on it).
     dns_listener: i32 = -1,
-    dns_listener_addr: netaddr.Ip = netaddr.Ip.v4(127, 0, 0, 1, 0),
+    dns_listener_addr: netaddr.Ip = netaddr.Ip.loopback(false, 0),
+    /// Holds the loopback port on which the tree's TCP sockets are parked.
+    park_holder: i32 = -1,
 
     pub fn init(gpa: std.mem.Allocator, listener: i32, cfg: Config) Handler {
         if (cfg.refused_fd) |fd| _ = linux.fcntl(fd, linux.F.SETFL, @as(u32, @bitCast(linux.O{ .NONBLOCK = true })));
         var h: Handler = .{ .gpa = gpa, .listener = listener, .cfg = cfg, .names = dns.Table.init(gpa) };
+        h.park_holder = bindLoopback(netaddr.Ip.loopback(false, 0));
+        setFlag(h.park_holder, linux.SOL.SOCKET, linux.SO.REUSEADDR, false);
         if (cfg.dns_synthetic) {
-            const s = bindLoopback(netaddr.Ip.v4(127, 0, 0, 1, 0));
-            if (s >= 0 and linux.errno(linux.listen(s, 64)) == .SUCCESS) {
-                h.dns_listener = s;
-                h.dns_listener_addr.port = boundPort(s);
-            } else if (s >= 0) {
-                _ = linux.close(s);
+            const s = bindLoopback(h.dns_listener_addr);
+            if (s >= 0) {
+                const local = localIp(s);
+                if (local != null and linux.errno(linux.listen(s, 64)) == .SUCCESS) {
+                    h.dns_listener = s;
+                    h.dns_listener_addr = local.?;
+                } else {
+                    _ = linux.close(s);
+                }
             }
         }
         return h;
@@ -123,16 +177,17 @@ pub const Handler = struct {
             self.gpa.destroy(c);
         }
         self.dns_conns.deinit(self.gpa);
-        self.bound_ports.deinit(self.gpa);
+        self.bound.deinit(self.gpa);
         self.bound_inodes.deinit(self.gpa);
         self.names.deinit();
         if (self.dns_listener >= 0) _ = linux.close(self.dns_listener);
+        if (self.park_holder >= 0) _ = linux.close(self.park_holder);
     }
 
     /// Serve until the direct child `child` exits; reaps every other process
     /// that reparents here. Returns the child's wait status.
     pub fn run(self: *Handler, child: i32) u32 {
-        const pipe_fds = [2]i32{ watchChildren(), -1 };
+        const children = watchChildren();
 
         var pfds: [2 + max_dns_conns]linux.pollfd = undefined;
         var listener_open = true;
@@ -141,7 +196,7 @@ pub const Handler = struct {
             var n: usize = 0;
             pfds[n] = .{ .fd = if (listener_open) self.listener else -1, .events = linux.POLL.IN, .revents = 0 };
             n += 1;
-            pfds[n] = .{ .fd = pipe_fds[0], .events = linux.POLL.IN, .revents = 0 };
+            pfds[n] = .{ .fd = children, .events = linux.POLL.IN, .revents = 0 };
             n += 1;
             for (self.dns_conns.items) |c| {
                 pfds[n] = .{ .fd = c.fd, .events = linux.POLL.IN, .revents = 0 };
@@ -151,16 +206,15 @@ pub const Handler = struct {
             if (linux.errno(rc) == .INTR) continue;
             if (pfds[1].revents != 0) {
                 var drain: [64]u8 = undefined;
-                while (@as(isize, @bitCast(linux.read(pipe_fds[0], &drain, drain.len))) > 0) {}
+                while (@as(isize, @bitCast(linux.read(children, &drain, drain.len))) > 0) {}
             }
             // Serve the resolver sockets polled this round first (in reverse,
             // so removals keep indexes valid); a notification may add more.
             var i: usize = n - 2;
             while (i > 0) {
                 i -= 1;
-                const ev = pfds[2 + i].revents;
-                if (ev == 0) continue;
-                if (!self.serveDns(self.dns_conns.items[i], ev)) self.dropDns(i);
+                if (pfds[2 + i].revents == 0) continue;
+                if (!self.dns_conns.items[i].serve(&self.names)) self.dropDns(i);
             }
             if (pfds[0].revents & linux.POLL.IN != 0) {
                 self.handleOne();
@@ -193,13 +247,16 @@ pub const Handler = struct {
         }
     }
 
-    /// socket(AF_INET or AF_INET6, SOCK_DGRAM): a Unix seqpacket socket in its place.
+    /// The filter sends IPv4/IPv6 stream sockets and every datagram socket:
+    /// a parked TCP socket, or a Unix seqpacket socket.
     fn onSocket(self: *Handler, n: *const SECCOMP.notif) void {
         const ty: u32 = @truncate(n.data.arg1);
         const flags = ty & (linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.SEQPACKET | flags | linux.SOCK.CLOEXEC, 0);
-        if (linux.errno(rc) != .SUCCESS) return self.fail(n.id, linux.errno(rc));
-        const s: i32 = @intCast(rc);
+        const s = if (ty & 0xf == linux.SOCK.STREAM)
+            self.parkedSocket(@truncate(n.data.arg0), flags)
+        else
+            newSocket(linux.AF.UNIX, linux.SOCK.SEQPACKET | flags);
+        if (s < 0) return self.failWith(n.id, s);
         defer _ = linux.close(s);
         const cloexec: u32 = if (ty & linux.SOCK.CLOEXEC != 0) @as(u32, @bitCast(linux.O{ .CLOEXEC = true })) else 0;
         var addfd: SECCOMP.notif_addfd = .{ .id = n.id, .flags = 0, .srcfd = @intCast(s), .newfd = 0, .newfd_flags = cloexec };
@@ -211,6 +268,43 @@ pub const Handler = struct {
         const fd_rc = linux.ioctl(self.listener, SECCOMP.IOCTL_NOTIF.ADDFD, @intFromPtr(&addfd));
         if (linux.errno(fd_rc) != .SUCCESS) return self.fail(n.id, .MFILE);
         self.reply(n.id, @intCast(fd_rc));
+    }
+
+    /// A TCP socket for the tree. Connections and allowed listeners use the
+    /// handler's own sockets, which replace it.
+    fn parkedSocket(self: *Handler, family: u32, flags: u32) i32 {
+        const s = newSocket(family, linux.SOCK.STREAM | flags);
+        if (s < 0) return s;
+        const rc = self.park(s, family == linux.AF.INET6);
+        if (rc == 0) return s;
+        _ = linux.close(s);
+        return rc;
+    }
+
+    /// Bind `s` to the port `park_holder` holds; 0 or a negative errno. Two
+    /// sockets share a port only while both allow address reuse, and the
+    /// kernel checks that again at listen: the holder allows it for the bind
+    /// alone, so listen fails for good. A bound socket cannot be bound again.
+    fn park(self: *Handler, s: i32, v6: bool) i32 {
+        var at = localIp(self.park_holder) orelse return -@as(i32, @intFromEnum(linux.E.ADDRNOTAVAIL));
+        if (v6) {
+            // The IPv4-mapped form exists also where IPv6 is disabled.
+            at = at.mapped();
+            setFlag(s, linux.IPPROTO.IPV6, linux.IPV6.V6ONLY, false);
+            if (self.cfg.allow_listen) {
+                // Servers set IPV6_V6ONLY before their bind, which a socket
+                // that has a port refuses: fix only the address, so a listen
+                // could reach no further than loopback.
+                const IP_BIND_ADDRESS_NO_PORT = 24;
+                setFlag(s, linux.SOL.IP, IP_BIND_ADDRESS_NO_PORT, true);
+                at.port = 0;
+                return bindTo(s, at);
+            }
+        }
+        setFlag(s, linux.SOL.SOCKET, linux.SO.REUSEADDR, true);
+        setFlag(self.park_holder, linux.SOL.SOCKET, linux.SO.REUSEADDR, true);
+        defer setFlag(self.park_holder, linux.SOL.SOCKET, linux.SO.REUSEADDR, false);
+        return bindTo(s, at);
     }
 
     fn onConnect(self: *Handler, n: *const SECCOMP.notif) void {
@@ -230,15 +324,14 @@ pub const Handler = struct {
             },
             .datagram => switch (addr) {
                 .ip => |ip| self.connectDatagram(n, fd, ip),
-                .unix_path => |p| self.connectUnix(n, fd, p, false),
+                .unix_path => |p| self.connectUnix(n, fd, p, linux.SOCK.SEQPACKET),
                 .unix_abstract => |a| self.refuseUnixAbstract(n, a),
                 .unspec => self.reply(n.id, 0),
                 else => self.fail(n.id, .INVAL),
             },
             .unix_stream => switch (addr) {
-                .unix_path => |p| self.connectUnix(n, fd, p, true),
+                .unix_path => |p| self.connectUnix(n, fd, p, linux.SOCK.STREAM),
                 .unix_abstract => |a| self.refuseUnixAbstract(n, a),
-                .invalid => self.fail(n.id, .INVAL),
                 else => self.fail(n.id, .INVAL),
             },
             // Netlink and other families: connect only sets a default peer
@@ -248,27 +341,16 @@ pub const Handler = struct {
     }
 
     fn connectTcp(self: *Handler, n: *const SECCOMP.notif, fd: i32, dst: netaddr.Ip) void {
-        if (self.cfg.proxy_tcp) |ep| {
-            if (dst.eql(ep)) return self.installConnected(n, fd, connectIp(ep));
+        if (self.cfg.proxy) |p| {
+            if (p == .tcp and dst.eql(p.tcp)) return self.installConnected(n, fd, connectIp(p.tcp));
         }
-        if (dst.isLoopback() and self.bound_ports.contains(dst.port)) {
-            return self.installConnected(n, fd, connectIp(dst));
-        }
+        if (self.bound.contains(dst.unmapped())) return self.installConnected(n, fd, connectIp(dst));
         if (dst.port == 53 and self.cfg.dns_synthetic) return self.installResolver(n, fd, true);
-        if (self.cfg.redirect and (self.cfg.proxy_tcp != null or self.cfg.proxy_unix != null)) {
-            const s = self.connectProxy();
-            if (s < 0) return self.fail(n.id, @enumFromInt(@as(u16, @intCast(-s))));
-            var src = netaddr.Ip.v4(127, 0, 0, 1, 0);
-            if (self.cfg.proxy_tcp != null) {
-                var sa: [128]u8 align(8) = undefined;
-                var sl: linux.socklen_t = sa.len;
-                if (linux.errno(linux.getsockname(s, @ptrCast(&sa), &sl)) == .SUCCESS) {
-                    switch (netaddr.parse(sa[0..sl])) {
-                        .ip => |ip| src = ip,
-                        else => {},
-                    }
-                }
-            }
+        if (self.cfg.redirect) {
+            const s = connectProxy(self.cfg);
+            if (s < 0) return self.failWith(n.id, s);
+            // A Unix socket proxy leaves no IP source to name.
+            const src = localIp(s) orelse netaddr.Ip.loopback(false, 0);
             var hdr: [proxyv2.max_len]u8 = undefined;
             const hl = proxyv2.encode(&hdr, src, dst, self.names.nameFor(dst), tgidOf(n.pid));
             if (!writeAll(s, hdr[0..hl])) {
@@ -289,14 +371,13 @@ pub const Handler = struct {
         self.fail(n.id, .ACCES);
     }
 
-    fn connectUnix(self: *Handler, n: *const SECCOMP.notif, fd: i32, path: []const u8, stream: bool) void {
-        if (!self.unixAllowed(path)) {
+    fn connectUnix(self: *Handler, n: *const SECCOMP.notif, fd: i32, path: []const u8, ty: u32) void {
+        const allowed = self.allowedSocket(path) orelse {
             // glibc asks nscd before every lookup; that refusal is no hint to give.
             if (!isNscd(path)) self.record(n, "unix", .{ .unix_path = path });
             return self.fail(n.id, .ACCES);
-        }
-        const ty: u32 = if (stream) linux.SOCK.STREAM else unixType(n.pid, fd);
-        self.installConnected(n, fd, connectUnixPath(path, ty));
+        };
+        self.installConnected(n, fd, connectUnixSocket(allowed, ty));
     }
 
     fn refuseUnixAbstract(self: *Handler, n: *const SECCOMP.notif, name: []const u8) void {
@@ -304,10 +385,10 @@ pub const Handler = struct {
         self.fail(n.id, .ACCES);
     }
 
-    fn unixAllowed(self: *const Handler, path: []const u8) bool {
-        if (self.cfg.proxy_unix) |ep| if (std.mem.eql(u8, ep, path)) return true;
-        for (self.cfg.unix_allowed) |p| if (std.mem.eql(u8, p, path)) return true;
-        return false;
+    fn allowedSocket(self: *const Handler, path: []const u8) ?UnixSocket {
+        if (self.cfg.proxy) |p| if (p == .unix and std.mem.eql(u8, p.unix.path, path)) return p.unix;
+        for (self.cfg.unix_allowed) |s| if (std.mem.eql(u8, s.path, path)) return s;
+        return null;
     }
 
     /// A connected pair: one end replaces the caller's descriptor, the
@@ -321,12 +402,12 @@ pub const Handler = struct {
             if (self.dns_listener < 0) return self.fail(n.id, .CONNREFUSED);
             const c = connectIp(self.dns_listener_addr);
             if (c < 0) return self.fail(n.id, .CONNREFUSED);
-            const a = linux.accept4(self.dns_listener, null, null, linux.SOCK.CLOEXEC);
-            if (linux.errno(a) != .SUCCESS) {
+            const a = acceptFrom(self.dns_listener, localIp(c));
+            if (a < 0) {
                 _ = linux.close(c);
                 return self.fail(n.id, .CONNREFUSED);
             }
-            pair = .{ c, @intCast(a) };
+            pair = .{ c, a };
         } else if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) {
             return self.fail(n.id, .NOBUFS);
         }
@@ -350,7 +431,7 @@ pub const Handler = struct {
     /// the caller's `fd`, keeping the caller's O_NONBLOCK and close-on-exec,
     /// and answer the call with success.
     fn installConnected(self: *Handler, n: *const SECCOMP.notif, fd: i32, s: i32) void {
-        if (s < 0) return self.fail(n.id, @enumFromInt(@as(u16, @intCast(-s))));
+        if (s < 0) return self.failWith(n.id, s);
         defer _ = linux.close(s);
         const flags = fdFlags(n.pid, fd) orelse return self.fail(n.id, .BADF);
         const O_NONBLOCK: u32 = @bitCast(linux.O{ .NONBLOCK = true });
@@ -360,11 +441,6 @@ pub const Handler = struct {
         const rc = linux.ioctl(self.listener, SECCOMP.IOCTL_NOTIF.ADDFD, @intFromPtr(&addfd));
         if (linux.errno(rc) != .SUCCESS) return self.fail(n.id, .BADF);
         self.reply(n.id, 0);
-    }
-
-    fn connectProxy(self: *Handler) i32 {
-        if (self.cfg.proxy_tcp) |ep| return connectIp(ep);
-        return connectUnixPath(self.cfg.proxy_unix.?, linux.SOCK.STREAM);
     }
 
     fn onBind(self: *Handler, n: *const SECCOMP.notif) void {
@@ -383,14 +459,13 @@ pub const Handler = struct {
                 if (!self.cfg.allow_listen) return self.fail(n.id, .ACCES);
                 var local = ip;
                 if (ip.isUnspecified()) {
-                    local = if (ip.v6) .{ .v6 = true, .bytes = [_]u8{0} ** 15 ++ [_]u8{1}, .port = ip.port } else netaddr.Ip.v4(127, 0, 0, 1, ip.port);
+                    local = netaddr.Ip.loopback(ip.v6, ip.port);
                 } else if (!ip.isLoopback()) {
                     return self.fail(n.id, .ADDRNOTAVAIL);
                 }
                 const s = bindLoopback(local);
-                if (s < 0) return self.fail(n.id, @enumFromInt(@as(u16, @intCast(-s))));
-                const port = boundPort(s);
-                self.bound_ports.put(self.gpa, port, {}) catch {};
+                if (s < 0) return self.failWith(n.id, s);
+                if (localIp(s)) |at| self.bound.put(self.gpa, at.unmapped(), {}) catch {};
                 if (fdInode(s)) |ino| self.bound_inodes.put(self.gpa, ino, {}) catch {};
                 self.installConnected(n, fd, s);
             },
@@ -398,8 +473,7 @@ pub const Handler = struct {
                 .ip => self.fail(n.id, .ACCES),
                 else => self.cont(n.id),
             },
-            // Unix and other sockets: the file rules govern socket files; a
-            // swap to a TCP socket during the check is caught at listen.
+            // Unix and other sockets: the file rules govern socket files.
             else => self.cont(n.id),
         }
     }
@@ -423,54 +497,22 @@ pub const Handler = struct {
         const proto = sockProto(n.pid, fd, &proto_buf) orelse return self.fail(n.id, .BADF);
         const addr = netaddr.parse(raw[0..len]);
         switch (classify(proto)) {
-            // TCP ignores the address (MSG_FASTOPEN is refused by the filter).
-            .tcp => self.cont(n.id),
+            // TCP ignores the address (MSG_FASTOPEN is refused by the filter);
+            // netlink reaches only the kernel.
+            .tcp, .other => self.cont(n.id),
             .datagram, .unix_stream => switch (addr) {
                 .ip => |ip| {
                     self.record(n, "udp", .{ .ip = ip });
                     self.fail(n.id, .ACCES);
                 },
-                .unix_path => |p| if (self.unixAllowed(p)) self.cont(n.id) else {
+                .unix_path => |p| {
                     self.record(n, "unix", .{ .unix_path = p });
                     self.fail(n.id, .ACCES);
                 },
                 .unix_abstract => |a| self.refuseUnixAbstract(n, a),
                 else => self.fail(n.id, .INVAL),
             },
-            .other => self.cont(n.id),
         }
-    }
-
-    // ── resolver ────────────────────────────────────────────────────
-
-    /// Returns false when the connection should be dropped.
-    fn serveDns(self: *Handler, c: *DnsConn, revents: i16) bool {
-        if (revents & linux.POLL.IN == 0) return false;
-        var out: [600]u8 = undefined;
-        if (!c.stream) {
-            var q: [1024]u8 = undefined;
-            const rc: isize = @bitCast(linux.read(c.fd, &q, q.len));
-            if (rc <= 0) return rc < 0 and linux.errno(@bitCast(rc)) == .AGAIN;
-            const len = dns.answer(&self.names, q[0..@intCast(rc)], &out) orelse return true;
-            _ = linux.write(c.fd, &out, len);
-            return true;
-        }
-        const rc: isize = @bitCast(linux.read(c.fd, c.buf[c.len..].ptr, c.buf.len - c.len));
-        if (rc <= 0) return rc < 0 and linux.errno(@bitCast(rc)) == .AGAIN;
-        c.len += @intCast(rc);
-        while (c.len >= 2) {
-            const qlen = std.mem.readInt(u16, c.buf[0..2], .big);
-            if (qlen + 2 > c.buf.len) return false;
-            if (c.len < qlen + 2) break;
-            var framed: [602]u8 = undefined;
-            if (dns.answer(&self.names, c.buf[2 .. 2 + qlen], framed[2..])) |len| {
-                std.mem.writeInt(u16, framed[0..2], @intCast(len), .big);
-                if (!writeAll(c.fd, framed[0 .. len + 2])) return false;
-            }
-            std.mem.copyForwards(u8, c.buf[0 .. c.len - qlen - 2], c.buf[qlen + 2 .. c.len]);
-            c.len -= qlen + 2;
-        }
-        return true;
     }
 
     fn dropDns(self: *Handler, i: usize) void {
@@ -509,6 +551,11 @@ pub const Handler = struct {
         _ = linux.ioctl(self.listener, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp));
     }
 
+    /// `fail` with the negative errno a socket helper returned.
+    fn failWith(self: *Handler, id: u64, negative_errno: i32) void {
+        self.fail(id, @enumFromInt(@as(u16, @intCast(-negative_errno))));
+    }
+
     fn cont(self: *Handler, id: u64) void {
         var resp: SECCOMP.notif_resp = .{ .id = id, .val = 0, .@"error" = 0, .flags = SECCOMP.USER_NOTIF_FLAG_CONTINUE };
         _ = linux.ioctl(self.listener, SECCOMP.IOCTL_NOTIF.SEND, @intFromPtr(&resp));
@@ -518,7 +565,8 @@ pub const Handler = struct {
     /// {"protocol":"tcp","address":"1.2.3.4","port":443,"pid":123,"at":<unix ms>}
     fn record(self: *Handler, n: *const SECCOMP.notif, protocol: []const u8, addr: netaddr.SockAddr) void {
         const fd = self.cfg.refused_fd orelse return;
-        var line: [512]u8 = undefined;
+        // Room for a socket path of 108 bytes that JSON escapes to 6 each.
+        var line: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&line);
         var ts: linux.timespec = undefined;
         _ = linux.clock_gettime(.REALTIME, &ts);
@@ -600,7 +648,8 @@ fn isNscd(path: []const u8) bool {
 
 const Kind = enum { tcp, datagram, unix_stream, other };
 
-/// The kernel names each socket's protocol (the sockfs dentry name).
+/// The kernel names each socket's protocol (the sockfs dentry name). "UNIX"
+/// is a seqpacket socket here, which stands in for every datagram socket.
 fn classify(proto: []const u8) Kind {
     if (std.mem.eql(u8, proto, "TCP") or std.mem.eql(u8, proto, "TCPv6")) return .tcp;
     if (std.mem.eql(u8, proto, "UNIX-STREAM")) return .unix_stream;
@@ -675,7 +724,7 @@ fn readMem(tid: u32, addr: u64, out: []u8) bool {
     return linux.errno(r) == .SUCCESS and r == out.len;
 }
 
-fn writeAll(fd: i32, bytes: []const u8) bool {
+pub fn writeAll(fd: i32, bytes: []const u8) bool {
     var off: usize = 0;
     while (off < bytes.len) {
         const r = linux.write(fd, bytes[off..].ptr, bytes.len - off);
@@ -686,70 +735,111 @@ fn writeAll(fd: i32, bytes: []const u8) bool {
     return true;
 }
 
-/// A blocking TCP connection to `ip`; the descriptor, or a negative errno.
+// The socket helpers below return a descriptor or a negative errno.
+
+fn negative(rc: usize) i32 {
+    return -@as(i32, @intFromEnum(linux.errno(rc)));
+}
+
+fn newSocket(family: u32, ty: u32) i32 {
+    const rc = linux.socket(family, ty | linux.SOCK.CLOEXEC, 0);
+    return if (linux.errno(rc) == .SUCCESS) @intCast(rc) else negative(rc);
+}
+
+fn setFlag(s: i32, level: i32, option: u32, on: bool) void {
+    const value: i32 = @intFromBool(on);
+    _ = linux.setsockopt(s, level, option, std.mem.asBytes(&value), 4);
+}
+
+/// bind(2); 0 or a negative errno.
+fn bindTo(s: i32, ip: netaddr.Ip) i32 {
+    var sa: [128]u8 align(8) = undefined;
+    const len = ip.toSockaddr(&sa);
+    return negative(linux.bind(s, @ptrCast(&sa), len));
+}
+
+/// Connect `s` (blocking) and return it, or close it.
+fn connectTo(s: i32, sa: *align(8) const [128]u8, len: u32) i32 {
+    if (s < 0) return s;
+    while (true) {
+        const rc = linux.connect(s, sa, len);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) == .SUCCESS) return s;
+        _ = linux.close(s);
+        return negative(rc);
+    }
+}
+
 fn connectIp(ip: netaddr.Ip) i32 {
-    const family: u32 = if (ip.v6) linux.AF.INET6 else linux.AF.INET;
-    const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return -@as(i32, @intFromEnum(linux.errno(rc)));
-    const s: i32 = @intCast(rc);
     var sa: [128]u8 align(8) = undefined;
-    const sl = ip.toSockaddr(&sa);
-    while (true) {
-        const c = linux.connect(s, &sa, sl);
-        if (linux.errno(c) == .INTR) continue;
-        if (linux.errno(c) != .SUCCESS) {
-            _ = linux.close(s);
-            return -@as(i32, @intFromEnum(linux.errno(c)));
-        }
-        return s;
-    }
+    const len = ip.toSockaddr(&sa);
+    return connectTo(newSocket(if (ip.v6) linux.AF.INET6 else linux.AF.INET, linux.SOCK.STREAM), &sa, len);
 }
 
-fn connectUnixPath(path: []const u8, ty: u32) i32 {
-    const rc = linux.socket(linux.AF.UNIX, ty | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return -@as(i32, @intFromEnum(linux.errno(rc)));
-    const s: i32 = @intCast(rc);
+/// Connect to an allowed socket. The path is opened without following any
+/// symbolic link and the connection goes to what was opened, so a process
+/// that can write the socket's folder cannot lead the handler, which runs
+/// outside the file rules, to another socket.
+fn connectUnixSocket(socket: UnixSocket, ty: u32) i32 {
+    const O_PATH_CLOEXEC: u32 = @bitCast(linux.O{ .PATH = true, .CLOEXEC = true });
+    const RESOLVE_NO_SYMLINKS = 0x04;
+    const how = extern struct { flags: u64, mode: u64, resolve: u64 }{ .flags = O_PATH_CLOEXEC, .mode = 0, .resolve = RESOLVE_NO_SYMLINKS };
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "{s}", .{socket.real}) catch return -@as(i32, @intFromEnum(linux.E.NAMETOOLONG));
+    const rc = linux.syscall4(.openat2, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(path.ptr), @intFromPtr(&how), @sizeOf(@TypeOf(how)));
+    if (linux.errno(rc) != .SUCCESS) return negative(rc);
+    const at: i32 = @intCast(rc);
+    defer _ = linux.close(at);
+    var link_buf: [32]u8 = undefined;
+    const link = std.fmt.bufPrint(&link_buf, "/proc/self/fd/{d}", .{at}) catch unreachable;
     var sa: [128]u8 align(8) = undefined;
-    const sl = netaddr.unixSockaddr(path, &sa) orelse {
-        _ = linux.close(s);
-        return -@as(i32, @intFromEnum(linux.E.NAMETOOLONG));
+    const len = netaddr.unixSockaddr(link, &sa).?;
+    return connectTo(newSocket(linux.AF.UNIX, ty), &sa, len);
+}
+
+/// A stream connection to the policy's proxy.
+pub fn connectProxy(cfg: Config) i32 {
+    return switch (cfg.proxy orelse return -@as(i32, @intFromEnum(linux.E.CONNREFUSED))) {
+        .tcp => |ip| connectIp(ip),
+        .unix => |u| connectUnixSocket(u, linux.SOCK.STREAM),
     };
+}
+
+/// Accept the waiting connection that comes from `peer`; any other one is
+/// a process outside the tree and is closed.
+fn acceptFrom(listener: i32, peer: ?netaddr.Ip) i32 {
     while (true) {
-        const c = linux.connect(s, &sa, sl);
-        if (linux.errno(c) == .INTR) continue;
-        if (linux.errno(c) != .SUCCESS) {
-            _ = linux.close(s);
-            return -@as(i32, @intFromEnum(linux.errno(c)));
-        }
-        return s;
-    }
-}
-
-/// A TCP socket bound to `ip`; the descriptor, or a negative errno.
-fn bindLoopback(ip: netaddr.Ip) i32 {
-    const family: u32 = if (ip.v6) linux.AF.INET6 else linux.AF.INET;
-    const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return -@as(i32, @intFromEnum(linux.errno(rc)));
-    const s: i32 = @intCast(rc);
-    const one: i32 = 1;
-    _ = linux.setsockopt(s, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one), 4);
-    var sa: [128]u8 align(8) = undefined;
-    const sl = ip.toSockaddr(&sa);
-    const b = linux.bind(s, @ptrCast(&sa), sl);
-    if (linux.errno(b) != .SUCCESS) {
+        var sa: [128]u8 align(8) = undefined;
+        var sl: linux.socklen_t = sa.len;
+        const rc = linux.accept4(listener, @ptrCast(&sa), &sl, linux.SOCK.CLOEXEC);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) return negative(rc);
+        const s: i32 = @intCast(rc);
+        const from = netaddr.parse(sa[0..sl]);
+        if (peer == null or (from == .ip and from.ip.eql(peer.?))) return s;
         _ = linux.close(s);
-        return -@as(i32, @intFromEnum(linux.errno(b)));
     }
-    return s;
 }
 
-fn boundPort(s: i32) u16 {
+/// A TCP socket bound to `ip`.
+fn bindLoopback(ip: netaddr.Ip) i32 {
+    const s = newSocket(if (ip.v6) linux.AF.INET6 else linux.AF.INET, linux.SOCK.STREAM);
+    if (s < 0) return s;
+    setFlag(s, linux.SOL.SOCKET, linux.SO.REUSEADDR, true);
+    const rc = bindTo(s, ip);
+    if (rc == 0) return s;
+    _ = linux.close(s);
+    return rc;
+}
+
+/// The IP address and port `s` is bound to; null for other sockets.
+pub fn localIp(s: i32) ?netaddr.Ip {
     var sa: [128]u8 align(8) = undefined;
     var sl: linux.socklen_t = sa.len;
-    if (linux.errno(linux.getsockname(s, @ptrCast(&sa), &sl)) != .SUCCESS) return 0;
+    if (linux.errno(linux.getsockname(s, @ptrCast(&sa), &sl)) != .SUCCESS) return null;
     return switch (netaddr.parse(sa[0..sl])) {
-        .ip => |ip| ip.port,
-        else => 0,
+        .ip => |ip| ip,
+        else => null,
     };
 }
 
@@ -766,67 +856,6 @@ fn fdInode(fd: i32) ?u64 {
     if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &stx)) != .SUCCESS) return null;
     return stx.ino;
 }
-
-/// Type of the caller's Unix socket from /proc/<tid>/net/unix
-/// (SOCK_DGRAM when it cannot be found).
-fn unixType(tid: u32, fd: i32) u32 {
-    const ino = socketInode(tid, fd) orelse return linux.SOCK.DGRAM;
-    var pbuf: [64]u8 = undefined;
-    const path = procPath(&pbuf, "/proc/{d}/net/unix", .{tid}) orelse return linux.SOCK.DGRAM;
-    var it = ProcNetLines.open(path) orelse return linux.SOCK.DGRAM;
-    defer it.close();
-    while (it.next()) |line| {
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        var cols: [7][]const u8 = undefined;
-        var k: usize = 0;
-        while (k < 7) : (k += 1) cols[k] = fields.next() orelse break;
-        if (k < 7) continue;
-        const inode = std.fmt.parseInt(u64, cols[6], 10) catch continue;
-        if (inode != ino) continue;
-        return std.fmt.parseInt(u32, cols[4], 16) catch linux.SOCK.DGRAM;
-    }
-    return linux.SOCK.DGRAM;
-}
-
-/// Line reader over a /proc/net table without allocation.
-const ProcNetLines = struct {
-    fd: i32,
-    buf: [8192]u8 = undefined,
-    start: usize = 0,
-    end: usize = 0,
-    eof: bool = false,
-
-    fn open(path: [*:0]const u8) ?ProcNetLines {
-        const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(rc) != .SUCCESS) return null;
-        return .{ .fd = @intCast(rc) };
-    }
-
-    fn close(self: *ProcNetLines) void {
-        _ = linux.close(self.fd);
-    }
-
-    fn next(self: *ProcNetLines) ?[]const u8 {
-        while (true) {
-            if (std.mem.indexOfScalarPos(u8, self.buf[0..self.end], self.start, '\n')) |nl| {
-                const line = self.buf[self.start..nl];
-                self.start = nl + 1;
-                return line;
-            }
-            if (self.eof) return null;
-            std.mem.copyForwards(u8, self.buf[0 .. self.end - self.start], self.buf[self.start..self.end]);
-            self.end -= self.start;
-            self.start = 0;
-            if (self.end == self.buf.len) return null;
-            const r: isize = @bitCast(linux.read(self.fd, self.buf[self.end..].ptr, self.buf.len - self.end));
-            if (r <= 0) {
-                self.eof = true;
-                continue;
-            }
-            self.end += @intCast(r);
-        }
-    }
-};
 
 test "protocol names classify sockets" {
     try std.testing.expectEqual(Kind.tcp, classify("TCPv6"));

@@ -21,6 +21,18 @@ pub const Ip = struct {
         return ip;
     }
 
+    /// ::1 when `v6`, else 127.0.0.1.
+    pub fn loopback(v6: bool, port: u16) Ip {
+        if (!v6) return v4(127, 0, 0, 1, port);
+        return .{ .v6 = true, .bytes = [_]u8{0} ** 15 ++ [_]u8{1}, .port = port };
+    }
+
+    /// The IPv4-mapped IPv6 form (::ffff:a.b.c.d) of an IPv4 address; an IPv6 address itself.
+    pub fn mapped(self: Ip) Ip {
+        if (self.v6) return self;
+        return .{ .v6 = true, .bytes = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff } ++ self.bytes[0..4].*, .port = self.port };
+    }
+
     /// The IPv4 address an IPv4-mapped IPv6 address (::ffff:a.b.c.d) stands for; itself otherwise.
     pub fn unmapped(self: Ip) Ip {
         if (!self.v6) return self;
@@ -43,7 +55,7 @@ pub const Ip = struct {
     pub fn isLoopback(self: Ip) bool {
         const a = self.unmapped();
         if (!a.v6) return a.bytes[0] == 127;
-        return std.mem.eql(u8, &a.bytes, &([_]u8{0} ** 15 ++ [_]u8{1}));
+        return std.mem.eql(u8, &a.bytes, &loopback(true, 0).bytes);
     }
 
     pub fn isUnspecified(self: Ip) bool {
@@ -168,14 +180,12 @@ test "parse IPv4, IPv6, Unix and abstract addresses" {
     var v6: Ip = .{ .v6 = true, .port = 443 };
     v6.bytes = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     try std.testing.expectEqualStrings("2001:db8::1", v6.format(&t));
-    var loop6: Ip = .{ .v6 = true, .port = 1 };
-    loop6.bytes[15] = 1;
+    const loop6 = Ip.loopback(true, 1);
     try std.testing.expect(loop6.isLoopback());
     try std.testing.expectEqualStrings("::1", loop6.format(&t));
-    var mapped: Ip = .{ .v6 = true, .port = 80 };
-    mapped.bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 };
-    try std.testing.expect(mapped.isLoopback());
-    try std.testing.expect(mapped.eql(Ip.v4(127, 0, 0, 1, 80)));
+    const mapped = Ip.v4(127, 0, 0, 1, 80).mapped();
+    try std.testing.expect(mapped.v6 and mapped.isLoopback());
+    try std.testing.expectEqual(Ip.v4(127, 0, 0, 1, 80), mapped.unmapped());
 
     const ulen = unixSockaddr("/run/x.sock", &buf).?;
     try std.testing.expectEqualStrings("/run/x.sock", parse(buf[0..ulen]).unix_path);

@@ -24,8 +24,8 @@ pub fn encode(out: *[max_len]u8, source: netaddr.Ip, destination: netaddr.Ip, au
     out[13] = if (v6) 0x21 else 0x11;
     var o: usize = 16;
     if (v6) {
-        @memcpy(out[o .. o + 16], &asV6(src));
-        @memcpy(out[o + 16 .. o + 32], &asV6(dst));
+        @memcpy(out[o .. o + 16], &src.mapped().bytes);
+        @memcpy(out[o + 16 .. o + 32], &dst.mapped().bytes);
         o += 32;
     } else {
         @memcpy(out[o .. o + 4], src.bytes[0..4]);
@@ -50,11 +50,6 @@ pub fn encode(out: *[max_len]u8, source: netaddr.Ip, destination: netaddr.Ip, au
     }
     std.mem.writeInt(u16, out[14..16], @intCast(o - 16), .big);
     return o;
-}
-
-fn asV6(ip: netaddr.Ip) [16]u8 {
-    if (ip.v6) return ip.bytes;
-    return [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff } ++ ip.bytes[0..4].*;
 }
 
 test "IPv4 header with authority and pid: the bytes the TypeScript test expects" {
