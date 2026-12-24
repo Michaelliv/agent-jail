@@ -69,11 +69,11 @@ for s in $setups; do
     1) run_setup "1 direct" env -C "$pkg" "${sshd_env[@]}" AGENT_JAIL_BYPASS_BIN="$bypass" AGENT_JAIL_EXPECT_NETWORK=seccomp-handler \
          AGENT_JAIL_EXPECT_FILES=mount-namespace "$bun" test test/ ;;
     2) run_setup "2 docker default" in_docker -e AGENT_JAIL_EXPECT_FILES=landlock "$image" \
-         /opt/bun/bun test test/network.test.ts test/files.test.ts test/processes.test.ts ;;
+         /opt/bun/bun test test/network.test.ts test/flags.test.ts test/files.test.ts test/processes.test.ts ;;
     3) run_setup "3 docker without Landlock" in_docker -e AGENT_JAIL_EXPECT_FILES=uid-only \
-         --security-opt seccomp="$repo/tests/docker/no-landlock.json" "$image" /opt/bun/bun test test/network.test.ts test/files.test.ts test/processes.test.ts ;;
+         --security-opt seccomp="$repo/tests/docker/no-landlock.json" "$image" /opt/bun/bun test test/network.test.ts test/flags.test.ts test/files.test.ts test/processes.test.ts ;;
     4) run_setup "4 network namespace" env -C "$pkg" "${sshd_env[@]}" AGENT_JAIL_NETWORK_MECHANISM=network-namespace \
-         AGENT_JAIL_EXPECT_NETWORK=network-namespace AGENT_JAIL_EXPECT_FILES=mount-namespace "$bun" test test/network.test.ts test/files.test.ts test/processes.test.ts ;;
+         AGENT_JAIL_EXPECT_NETWORK=network-namespace AGENT_JAIL_EXPECT_FILES=mount-namespace "$bun" test test/network.test.ts test/flags.test.ts test/files.test.ts test/processes.test.ts ;;
     *) echo "unknown setup $s" >&2; exit 2 ;;
   esac
 done

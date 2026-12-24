@@ -44,10 +44,33 @@ Plus one shorthand and some operational knobs:
 | `--uid N` | Drop to uid `N` before exec. Needs root. Each `--rw` path is handed to `N` at mode 0700, except a world-writable one (`/dev/null`, `/tmp`): `N` can already write it and other users share it, so it keeps its owner and mode. |
 | `--gid N` | Drop to gid `N` (defaults to `--uid`). |
 | `--cwd PATH` | Working directory for the child. |
-| `--unix-socket PATH` | Restrict outbound Unix socket connections to the listed existing paths. Repeatable. Enforced on macOS; other hosts refuse in strict mode or warn under `--best-effort`. No flag means no socket restriction. |
+| `--unix-socket PATH` | Restrict outbound Unix socket connections to the listed existing paths. Repeatable. Enforced on macOS; other hosts refuse in strict mode or warn under `--best-effort`. No flag means no socket restriction. With `--network endpoints`, a further socket the sandbox may connect to (below). |
 | `--best-effort` | Don't fail when a requested protection can't be delivered. Warn once on stderr and continue with whatever backend(s) do apply. Without this flag, missing capabilities are fatal. |
 | `-h, --help` | Show help. |
 | `-V, --version` | Show version. |
+
+The network limits and the require level are flags too, one per field of
+the policy's `network` and its `require` ("Policy, probe and the
+TypeScript API", below). Any of them runs the flags as that policy: the
+path flags are its `files`, `--uid`/`--gid` its `identity`, paths must be
+absolute, the probe picks the mechanisms, and `--probe` and `--refused-fd`
+work as with `--policy-fd`.
+
+| Flag | Meaning |
+|---|---|
+| `--network MODE` | `open` (default), `none` (no connection at all) or `endpoints`. |
+| `--endpoint ADDR` | With `endpoints`, required: the only destination, a listener the caller owns: `127.0.0.1:PORT`, `[::1]:PORT` or an absolute Unix socket path. |
+| `--dns MODE` | With `endpoints`, required: `synthetic` (names get addresses from 198.18.0.0/15 whose names travel in the PROXY header; Linux) or `refuse`. |
+| `--redirect` | With `endpoints`: TCP connections to other destinations arrive at the endpoint with a PROXY protocol v2 header carrying the original destination (Linux); without it they are refused. |
+| `--unix-socket PATH` | With `endpoints`: a further Unix socket the sandbox may connect to. Repeatable. |
+| `--allow-loopback-listen` | With `endpoints`: the sandbox may listen on loopback. |
+| `--require LEVEL` | `all` (default): a limit no mechanism enforces stops the spawn; `best-effort`: one warning line per such limit. `--best-effort` is `--require best-effort`. |
+
+```
+agent-jail --system-ro --rw /data/workspace --list / \
+  --network endpoints --endpoint 127.0.0.1:8080 --redirect --dns synthetic \
+  --refused-fd 3 -- /app/agent 3>refused.jsonl
+```
 
 ## The layers
 
@@ -150,7 +173,8 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   not exist for the sandbox. A working directory outside the policy is
   replaced by `/` with a warning on stderr. Without Landlock,
   `/proc/PID/root` of the uid's processes outside the sandbox stays
-  reachable (reported in `notEnforced`). The flag form does not use it.
+  reachable (reported in `notEnforced`). The flag form uses it only with
+  the network or require flags.
 - Where Landlock alone enforces the file rules (`files: "landlock"`, no
   user namespaces and no uid switch), hidden paths inside a read-only or
   read-write path stay readable, and the entries of hidden paths inside a
@@ -191,9 +215,9 @@ launcher on a host without the PID namespace) can no longer connect.
 agent-jail covers filesystem isolation (everywhere) and process-tree
 isolation (Linux). It explicitly does NOT:
 
-- Limit the network under the flag form: networking is limited only
-  through a policy (`--policy-fd`, above); the macOS Unix socket
-  connection allowlist is the flag-form exception
+- Filter the network by destination: a limited network (`--policy-fd` or
+  the network flags, above) reaches only one endpoint the caller owns,
+  which decides what to do with redirected connections
 - Limit resources (use cgroups or ulimit)
 - Filter system calls beyond the network filter of the seccomp handler
 - Sanitize the environment (env vars pass through — sanitize before invoking)

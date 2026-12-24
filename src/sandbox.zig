@@ -324,7 +324,6 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
 /// exits; returns its wait status. Other children (orphans reparented to
 /// this subreaper) are reaped on the way.
 fn waitChild(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, pid: std.c.pid_t, use_handler: bool, use_namespace: bool, ctl: [2]i32) Error!c_int {
-
     if (use_handler) {
         _ = std.os.linux.close(ctl[1]);
         const listener = recvFd(ctl[0]);
@@ -620,7 +619,6 @@ const ChildExtra = struct {
     /// the command asks for SIGKILL when it dies. 0 otherwise.
     parent_pid: std.c.pid_t = 0,
 };
-
 
 /// Child-side setup between fork and exec:
 /// 1. chdir (if --cwd) so it runs in the right directory.
@@ -1159,6 +1157,45 @@ test "path filtering releases allocations at every allocation failure" {
 test "socket-only policy selects only a backend that enforces it" {
     const backend = pickBackend(.{ .unix_sockets = &.{"/tmp/socket"} });
     try std.testing.expectEqual(if (builtin.os.tag == .macos) Backend.sandbox_exec else Backend.none, backend);
+}
+
+fn seatbeltProfileFromFlags(arena: std.mem.Allocator, argv: []const [:0]const u8) ![]const u8 {
+    var diag: policy.Diagnostic = .{};
+    const p = (try Args.policyFromFlags(try Args.parse(arena, argv), &diag)).?;
+    return darwin.renderProfile(arena, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = seatbeltNetwork(p.network) });
+}
+
+test "network flags render the Seatbelt profile of the same policy" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const endpoint = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "endpoints", "--endpoint", "127.0.0.1:8790", "--dns", "refuse", "--redirect", "--", "true" });
+    try std.testing.expectEqualStrings(
+        \\(version 1)
+        \\(allow default)
+        \\(deny network*)
+        \\(allow network-outbound (remote tcp "localhost:8790"))
+        \\(deny mach-lookup (global-name "com.apple.dnssd.service"))
+        \\(allow mach-lookup (global-name "com.apple.trustd.agent"))
+        \\
+    , endpoint);
+
+    const listen = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "endpoints", "--endpoint", "[::1]:9", "--dns", "synthetic", "--allow-loopback-listen", "--", "true" });
+    try std.testing.expect(std.mem.indexOf(u8, listen, "(allow network-bind network-inbound (local ip \"localhost:*\"))\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listen, "(allow network-outbound (remote tcp \"localhost:9\"))\n") != null);
+
+    const unix = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "endpoints", "--endpoint", "/tmp/ep.sock", "--dns", "refuse", "--", "true" });
+    try std.testing.expect(std.mem.indexOf(u8, unix, "(deny network*)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unix, "remote tcp") == null);
+
+    const none = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--network", "none", "--", "true" });
+    try std.testing.expect(std.mem.indexOf(u8, none, "(deny network*)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, none, "remote tcp") == null);
+    try std.testing.expect(std.mem.indexOf(u8, none, "local ip") == null);
+
+    const open = try seatbeltProfileFromFlags(arena, &.{ "agent-jail", "--require", "all", "--network", "open", "--", "true" });
+    try std.testing.expectEqualStrings("(version 1)\n(allow default)\n", open);
 }
 
 test "chown nonexistent → FileNotFound" {

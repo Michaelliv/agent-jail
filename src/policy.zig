@@ -28,6 +28,14 @@ pub const Endpoint = union(enum) {
     unix: []const u8,
 };
 
+/// True for the hosts a TCP endpoint may have: the endpoint listens on loopback.
+pub fn isEndpointHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1");
+}
+
+/// The longest Unix socket path an endpoint may have (sun_path holds 108 bytes with the NUL).
+pub const max_unix_path_len = 107;
+
 pub const Dns = enum { synthetic, refuse };
 
 pub const Endpoints = struct {
@@ -181,14 +189,13 @@ fn parseEndpoint(v: Value, diag: *Diagnostic) Error!Endpoint {
     if (obj.get("unix")) |u| {
         const path = try expectString(u, "policy.network.endpoint.unix", diag);
         if (!isAbsolute(path)) return fail(diag, "policy.network.endpoint.unix must be an absolute path");
-        if (path.len >= 108) return fail(diag, "policy.network.endpoint.unix is longer than a Unix socket path may be");
+        if (path.len > max_unix_path_len) return fail(diag, "policy.network.endpoint.unix is longer than a Unix socket path may be");
         return .{ .unix = path };
     }
     const tcp = try expectObject(obj.get("tcp") orelse return fail(diag, "policy.network.endpoint must have exactly one of \"tcp\" or \"unix\""), "policy.network.endpoint.tcp", diag);
     try onlyKeys(tcp, &.{ "host", "port" }, "policy.network.endpoint.tcp", diag);
     const host = try expectString(tcp.get("host") orelse return fail(diag, "policy.network.endpoint.tcp.host is required"), "policy.network.endpoint.tcp.host", diag);
-    if (!std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "::1"))
-        return fail(diag, "policy.network.endpoint.tcp.host must be \"127.0.0.1\" or \"::1\"");
+    if (!isEndpointHost(host)) return fail(diag, "policy.network.endpoint.tcp.host must be \"127.0.0.1\" or \"::1\"");
     const port = try expectU32(tcp.get("port") orelse return fail(diag, "policy.network.endpoint.tcp.port is required"), "policy.network.endpoint.tcp.port", diag);
     if (port == 0 or port > 65535) return fail(diag, "policy.network.endpoint.tcp.port must be 1-65535");
     return .{ .tcp = .{ .host = host, .port = @intCast(port) } };

@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !u8 {
     var pol: ?policy.Policy = null;
     if (parsed.policy_fd) |fd| {
         if (parsed.hasPolicyFlags()) {
-            try stderr.writeAll("agent-jail: --policy-fd replaces the path, identity, socket and --best-effort flags; pass one or the other\n");
+            try stderr.writeAll("agent-jail: --policy-fd replaces the path, identity, socket, network and require flags and --best-effort; pass one or the other\n");
             try stderr.flush();
             return 2;
         }
@@ -69,6 +69,17 @@ pub fn main(init: std.process.Init) !u8 {
                 } else {
                     try stderr.print("agent-jail: invalid policy: {s}\n", .{diag.message});
                 }
+                try stderr.flush();
+                return 2;
+            },
+        };
+    } else {
+        // The network and require flags make the flags a policy, run like one from --policy-fd.
+        var diag: policy.Diagnostic = .{};
+        pol = Args.policyFromFlags(parsed, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.InvalidPolicy => {
+                try stderr.print("agent-jail: {s}: {s}\n", .{ diag.field, diag.message });
                 try stderr.flush();
                 return 2;
             },
@@ -153,7 +164,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
 }
 
-/// Spawn under a policy read from `--policy-fd`: the probe decides the
+/// Spawn under a policy from `--policy-fd` or the flags: the probe decides the
 /// mechanisms, and a limit no mechanism enforces stops the spawn under
 /// `require: "all"` or prints one warning line under "best-effort".
 fn runPolicy(gpa: std.mem.Allocator, parsed: *Args.Parsed, p: policy.Policy, stderr: *std.Io.Writer) !u8 {
@@ -185,6 +196,8 @@ fn runPolicy(gpa: std.mem.Allocator, parsed: *Args.Parsed, p: policy.Policy, std
     parsed.require = p.require;
     parsed.network = p.network;
     parsed.unix_sockets = if (builtin.os.tag == .macos) unix_sockets.items else &.{};
+    parsed.uid = null;
+    parsed.gid = null;
     if (p.identity) |id| {
         if (host.root) {
             parsed.uid = id.uid;
@@ -256,6 +269,29 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\                         Enforced on macOS. Other hosts refuse unless
         \\                         --best-effort (warns, no socket isolation).
         \\                         Does not restrict TCP/UDP or socket creation.
+        \\                         With --network endpoints: see Network.
+        \\
+        \\Network and require level (the policy's network fields and require;
+        \\any of these runs the flags as that policy, as with --policy-fd: the
+        \\probe picks the mechanisms, and paths must be absolute):
+        \\  --network MODE         open (default), none or endpoints.
+        \\  --endpoint ADDR        With endpoints, required: the only destination,
+        \\                         a listener the caller owns: 127.0.0.1:PORT,
+        \\                         [::1]:PORT or an absolute Unix socket path.
+        \\  --dns MODE             With endpoints, required: synthetic (names get
+        \\                         198.18.0.0/15 addresses, carried to the endpoint
+        \\                         in the PROXY header; Linux) or refuse.
+        \\  --redirect             With endpoints: TCP to other destinations
+        \\                         arrives at the endpoint with a PROXY v2 header
+        \\                         (Linux); without it, it is refused.
+        \\  --unix-socket PATH     With endpoints: a further Unix socket the
+        \\                         sandbox may connect to. Repeatable.
+        \\  --allow-loopback-listen
+        \\                         With endpoints: the sandbox may listen on
+        \\                         loopback.
+        \\  --require LEVEL        all (default): a limit no mechanism enforces
+        \\                         stops the spawn; best-effort: one warning line
+        \\                         per such limit. --best-effort is best-effort.
         \\
         \\Identity:
         \\  --uid N                Drop to this uid before exec (needs root).
@@ -267,14 +303,17 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\                         be delivered by the host. Warn once on stderr
         \\                         and continue with whatever backend(s) apply.
         \\
-        \\Policy (in place of the path, identity and socket flags):
+        \\Policy (in place of the path, identity, socket, network and require
+        \\flags):
         \\  --policy-fd N          Read the policy JSON from descriptor N: files,
         \\                         network (open | none | endpoints), identity,
         \\                         require. See npm/agent-jail/src/index.ts.
         \\  --refused-fd N         Write one JSON line per refused connection to
-        \\                         descriptor N (seccomp handler only).
+        \\                         descriptor N, with --policy-fd or the network
+        \\                         flags (seccomp handler only).
         \\  --probe                Print the host's mechanisms as JSON (with
-        \\                         --policy-fd: also the mechanism per limit).
+        \\                         --policy-fd or the network and require flags:
+        \\                         also the mechanism per limit).
         \\
         \\Info:
         \\  -h, --help             Show this help.

@@ -140,7 +140,7 @@ exports `parseProxyHeader` and `encodeProxyHeader`.
 
 ## The flag form
 
-The launcher also takes flags, without a policy (no network limits):
+The launcher also takes flags in place of a policy:
 
 ```js
 import { path } from "agent-jail";
@@ -152,6 +152,28 @@ spawn(path, ["--best-effort", "--system-ro", "--rw", workspace, "--hide", secret
 ```sh
 npx agent-jail --version
 npx agent-jail --best-effort --system-ro --rw /tmp/work -- /usr/bin/true
+```
+
+The policy's network fields and `require` have one flag each. Any of them
+runs the flags as that policy (the path flags are its `files`,
+`--uid`/`--gid` its `identity`; paths are absolute), with the same checks,
+probe and report; `--refused-fd N` writes the refused connections to
+descriptor N as JSON lines.
+
+| Flag | Policy field |
+|---|---|
+| `--network open\|none\|endpoints` | `network.mode` (default `open`) |
+| `--endpoint 127.0.0.1:PORT\|[::1]:PORT\|PATH` | `network.endpoint`: `{ tcp }`, or `{ unix }` for an absolute path |
+| `--redirect` | `network.redirect: true` |
+| `--dns synthetic\|refuse` | `network.dns` (required with `endpoints`) |
+| `--unix-socket PATH` (repeatable) | `network.unixSockets` |
+| `--allow-loopback-listen` | `network.allowLoopbackListen: true` |
+| `--require all\|best-effort` | `require` (default `all`; `--best-effort` is `best-effort`) |
+
+```sh
+npx agent-jail --system-ro --rw /tmp/work --list / \
+  --network endpoints --endpoint 127.0.0.1:8080 --redirect --dns synthetic -- curl http://example.com/
+npx agent-jail --probe --network none   # which mechanism enforces each limit here
 ```
 
 ## License
