@@ -185,6 +185,26 @@ describe.skipIf(!linux)("network", () => {
     }
   }, 30_000);
 
+  test("a Unix socket endpoint outside the granted paths is reachable directly", async () => {
+    // Its folder is not granted: the sandbox reaches the socket alone.
+    const dir = mkdtempSync(join(tmpdir(), "agent-jail-ep-"));
+    chmodSync(dir, 0o755);
+    const path = join(dir, "endpoint.sock");
+    writeFileSync(join(dir, "sibling"), "sibling-content\n");
+    chmodSync(join(dir, "sibling"), 0o644);
+    const uep = await startReferenceEndpoint({ listen: { unix: path }, reply });
+    chmodSync(path, 0o777);
+    try {
+      const r = await run(endpointsPolicy(uep), `curl -s -m 5 --unix-socket ${path} http://endpoint/unix-direct; cat ${dir}/sibling 2>/dev/null`);
+      expect(r.stdout).toStartWith("ok\n");
+      if (filesMechanism === "mount-namespace") expect(r.stdout).not.toContain("sibling-content");
+      expect(await uep.waitFor((x) => x.firstBytes.toString().includes("/unix-direct"))).toBeDefined();
+    } finally {
+      await uep.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test.skipIf(!has("python3"))("Unix sockets outside the policy are refused (seccomp layer)", async () => {
     if (mechanism !== "seccomp-handler") return;
     const path = join(work, "other.sock");

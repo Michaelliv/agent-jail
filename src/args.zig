@@ -16,9 +16,10 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Paths `--system-ro` expands to. Non-existent entries are skipped at
-/// apply-time, so the same list works on Linux, macOS, Alpine, etc.
-pub const SYSTEM_RO_PATHS = [_][]const u8{
+/// Paths `--system-ro` expands to. It adds only the entries that exist on
+/// this host, so the same list works on Linux, macOS (no /lib), Alpine
+/// (no /lib64), etc., without --best-effort.
+pub const SYSTEM_RO_PATHS = [_][:0]const u8{
     "/usr",
     "/lib",
     "/lib64",
@@ -138,7 +139,7 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
         } else if (mem.eql(u8, arg, "--unix-socket")) {
             try unix_sockets.append(arena, try takeValue(argv, &i));
         } else if (mem.eql(u8, arg, "--system-ro")) {
-            for (SYSTEM_RO_PATHS) |p| try ro.append(arena, p);
+            try appendExisting(arena, &ro, &SYSTEM_RO_PATHS);
         } else if (mem.eql(u8, arg, "--cwd")) {
             cwd = try takeValue(argv, &i);
         } else if (mem.eql(u8, arg, "--best-effort")) {
@@ -286,6 +287,11 @@ fn flagError(diag: *policy.Diagnostic, flag: []const u8, message: []const u8) po
     return error.InvalidPolicy;
 }
 
+/// Append each of `paths` that exists on this host.
+fn appendExisting(arena: Allocator, list: *std.ArrayList([]const u8), paths: []const [:0]const u8) Error!void {
+    for (paths) |p| if (std.c.access(p.ptr, 0) == 0) try list.append(arena, p);
+}
+
 fn parseFd(v: []const u8) Error!i32 {
     return std.fmt.parseInt(i32, v, 10) catch return error.InvalidNumber;
 }
@@ -340,7 +346,7 @@ test "parse rw/ro/hide" {
     try std.testing.expectEqualStrings("/data/work", parsed.rw[0]);
 }
 
-test "--system-ro expands to multiple paths" {
+test "--system-ro expands to the system paths that exist here" {
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -348,8 +354,21 @@ test "--system-ro expands to multiple paths" {
 
     const argv = [_][:0]const u8{ "agent-jail", "--system-ro", "--", "/bin/true" };
     const parsed = try parse(arena, &argv);
-    try std.testing.expectEqual(SYSTEM_RO_PATHS.len, parsed.ro.len);
+    var existing: usize = 0;
+    for (SYSTEM_RO_PATHS) |p| existing += @intFromBool(std.c.access(p.ptr, 0) == 0);
+    try std.testing.expectEqual(existing, parsed.ro.len);
     try std.testing.expectEqualStrings("/usr", parsed.ro[0]);
+    for (parsed.ro) |p| try std.testing.expect(std.c.access((try arena.dupeZ(u8, p)).ptr, 0) == 0);
+}
+
+test "missing system paths are left out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: std.ArrayList([]const u8) = .empty;
+    try appendExisting(arena, &list, &.{ "/definitely/missing/agent-jail", "/", "/definitely/missing/too" });
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    try std.testing.expectEqualStrings("/", list.items[0]);
 }
 
 test "--best-effort parses to bool" {

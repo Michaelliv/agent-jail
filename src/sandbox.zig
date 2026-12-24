@@ -177,20 +177,27 @@ pub fn pickBackend(args: Args.Parsed) Backend {
 
 /// Full plan: filesystem/identity backend plus whether to enter a PID
 /// namespace. PID-ns activates whenever the user asked for any sandboxing
-/// (--rw/--ro/--uid) on Linux AND a pre-flight probe confirms unshare,
-/// uid_map writes and the /proc mount succeed end-to-end. The probe avoids
-/// committing the real spawn to a double-fork flow on hosts where the
-/// namespace setup is half-broken (some CI runners, restricted containers).
+/// (--rw/--ro/--list/--hide/--uid/--unix-socket) on Linux AND a pre-flight
+/// probe confirms unshare, uid_map writes and the /proc mount succeed
+/// end-to-end, whether or not a file backend applies (a host without
+/// Landlock still gets it). The probe avoids committing the real spawn to a
+/// double-fork flow on hosts where the namespace setup is half-broken (some
+/// CI runners, restricted containers).
 pub fn pickPlan(args: Args.Parsed) Plan {
-    const backend = pickBackend(args);
-    return .{ .backend = backend, .pid_isolation = backend != .none and pidns.probe() };
+    return .{ .backend = pickBackend(args), .pid_isolation = wantsSandbox(args) and pidns.probe() };
 }
 
-/// `pickPlan` with the PID namespace probe's result already known (the
-/// policy path's host probe ran it).
+/// The plan of a policy (`--policy-fd` or the network and require flags),
+/// with the host probe's PID namespace result: every policy is a sandbox
+/// request, so the PID namespace applies wherever the host offers it, with
+/// or without file rules.
 pub fn pickPlanWith(args: Args.Parsed, pid_namespace: bool) Plan {
-    const backend = pickBackend(args);
-    return .{ .backend = backend, .pid_isolation = backend != .none and pid_namespace };
+    return .{ .backend = pickBackend(args), .pid_isolation = pid_namespace };
+}
+
+fn wantsSandbox(args: Args.Parsed) bool {
+    return args.uid != null or args.rw.len > 0 or args.ro.len > 0 or args.hide.len > 0 or
+        args.list.len > 0 or args.unix_sockets.len > 0;
 }
 
 /// Fork, set up the sandbox in the child, exec, wait for the child.
@@ -257,11 +264,12 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     extra.hide_files = builtin.os.tag == .linux and report.files == .@"mount-namespace";
     extra.in_mount_namespace = plan.pid_isolation or use_namespace;
     if (args.uid != null) extra.identity = .{ .uid = ids.uid, .gid = ids.gid };
-    if (args.network == .endpoints) extra.unix_sockets = args.network.endpoints.unix_sockets;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+
+    if (args.network == .endpoints) extra.unix_sockets = try reachableSockets(arena, args.network.endpoints);
 
     // Build argv. For sandbox-exec, prepend ["sandbox-exec", "-p", profile]
     // so the spawn target becomes sandbox-exec itself, which then re-execs
@@ -406,6 +414,17 @@ fn killChildren(path: [*:0]const u8) usize {
     return killed;
 }
 
+/// The Unix sockets the sandbox connects to by path: a Unix socket
+/// endpoint, then `unixSockets`. The mount namespace keeps each of them
+/// (the socket alone, not its directory) in the sandbox's root.
+fn reachableSockets(arena: std.mem.Allocator, e: policy.Endpoints) Error![]const []const u8 {
+    if (e.endpoint != .unix) return e.unix_sockets;
+    const out = arena.alloc([]const u8, 1 + e.unix_sockets.len) catch return error.OutOfMemory;
+    out[0] = e.endpoint.unix;
+    @memcpy(out[1..], e.unix_sockets);
+    return out;
+}
+
 fn seatbeltNetwork(n: policy.Network) ?darwin.Network {
     return switch (n) {
         .open => null,
@@ -425,6 +444,7 @@ fn buildSandboxExecArgv(arena: std.mem.Allocator, args: Args.Parsed) Error![]con
         .list = args.list,
         .unix_sockets = args.unix_sockets,
         .network = seatbeltNetwork(args.network),
+        .tmpdir = if (std.c.getenv("TMPDIR")) |t| std.mem.span(t) else null,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PathTooLong => return error.PathTooLong,

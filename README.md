@@ -25,8 +25,9 @@ agent-jail \
 
 agent-jail applies every layer the host supports and warns on stderr for
 every layer it can't. On Linux with Landlock: a kernel-enforced sandbox.
-On macOS: the Sandbox kext (sandbox-exec) denies the `--hide` paths and
-allows everything else (see the layers below).
+On macOS: the Sandbox kext (sandbox-exec) limits writes to the `--rw`
+paths, the temp folders and the usual devices, denies the `--hide` paths,
+and leaves other reads open (see the layers below).
 On managed container platforms: a Landlock sandbox with no root required.
 
 ## The flags
@@ -36,7 +37,7 @@ Three verbs describe what the sandbox can do with a path:
 | Flag | Meaning |
 |---|---|
 | `--rw PATH` | Sandbox can read and write under `PATH`. Created if missing. Repeatable. |
-| `--ro PATH` | Sandbox can read (and execute) under `PATH`, and not write. Enforced by Landlock; on macOS the profile allows everything by default, so a `--ro` path stays writable there. A missing path is an error unless `--best-effort`. Repeatable. |
+| `--ro PATH` | Sandbox can read (and execute) under `PATH`, and not write. Enforced by Landlock or the macOS Sandbox kext (there, paths outside the verbs stay readable). A missing path is an error unless `--best-effort`. Repeatable. |
 | `--hide PATH` | Sandbox can't touch `PATH`. Enforced by the macOS Sandbox kext (the more specific path wins: a hidden folder inside an `--rw` tree stays denied, an `--rw` folder inside a hidden tree is open), the uid switch (0700, owned by the caller), or Landlock (default-deny) when `PATH` lies outside every granted path: Landlock only grants, so inside an `--rw`/`--ro` tree it cannot deny. An existing `PATH` is set to mode 0700 on the host when agent-jail may change it. Repeatable. |
 
 Plus one shorthand, a directory-listing grant and some operational knobs:
@@ -90,7 +91,7 @@ mount namespace file layer and the network layers.
 | **uid switch** | `--uid N` and caller is root | `setgroups(0)` / `setresgid` / `setresuid` in the child before exec; POSIX permission check enforces the boundary. Works on any UNIX kernel. |
 | **Landlock** | `--rw` / `--ro` / `--system-ro` / `--list` on Linux 5.13+ with the LSM enabled | Kernel-enforced path-beneath rules applied in the child before exec. Works **unprivileged** — no root, no caps, no `--privileged` container flag. The only mechanism that works on Render, Fly, and other managed platforms. |
 | **PID namespace** | The uid switch or Landlock applies, on Linux with unprivileged user namespaces enabled (default on most distros; not in a default Docker container, whose seccomp profile refuses them) | Double-fork through `unshare(CLONE_NEWUSER \| CLONE_NEWNS \| CLONE_NEWPID)`: agent-jail's init is PID 1 of a fresh PID namespace, mounts that namespace's `/proc`, and runs the command as PID 2. The command's `/proc` only shows its own subtree, and `kill(2)` can only reach processes it itself spawned — sibling agents and the host are invisible and unreachable. When the command exits, init exits with its status and the kernel ends every other process of the namespace (background jobs, daemons, orphans). The command keeps its uid inside. |
-| **Sandbox kext** | Any path verb or `--unix-socket` on macOS | Renders an SBPL profile from `--rw`/`--ro`/`--hide` and exec's `sandbox-exec(1)`. The macOS kernel honors the rules the same way it does for Chromium and Docker. Works unprivileged. The profile starts from `(allow default)`: `--hide` paths are denied, `--rw` and `--ro` add nothing to the default (a `--ro` path stays writable, paths outside every grant stay reachable). |
+| **Sandbox kext** | Any path verb or `--unix-socket` on macOS | Renders an SBPL profile from `--rw`/`--ro`/`--hide` and exec's `sandbox-exec(1)`. The macOS kernel honors the rules the same way it does for Chromium and Docker. Works unprivileged. With any path verb the profile denies every write except under `--rw`, the temp folders (`/private/tmp` and `$TMPDIR`'s per-user folder) and the devices a shell writes (`/dev/null`, `/dev/tty`, `/dev/fd`, ...); `--ro` paths are read-only, `--hide` paths are denied, and the more specific path wins. Reads start from `(allow default)`: paths outside the verbs stay readable. |
 
 ### Processes the command leaves behind
 
@@ -223,9 +224,11 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   the command through the launcher, and a later `SIGKILL` to the group
   does not leave the command running on Linux (see "Processes the command
   leaves behind").
-- On macOS the Seatbelt profile allows everything by default: `hidden`
-  paths are denied, while `readOnly` and `readWrite` grant nothing beyond
-  the default (a `readOnly` path stays writable).
+- On macOS the Seatbelt profile limits writes to `readWrite`, the temp
+  folders and the usual devices, and denies `hidden` paths; reads start
+  from `(allow default)`, so paths outside the policy stay readable.
+  `notEnforced` reports that, so `require: "all"` refuses a policy with
+  file rules there.
 - `agent-jail/testing` exports `startReferenceEndpoint`, a listener that
   records each connection with its header and can forward it to the
   original destination, for tests and local development.
@@ -268,6 +271,8 @@ does NOT:
 - Filter system calls beyond the network filter of the seccomp handler
 - Sanitize the environment (env vars pass through — sanitize before invoking)
 - Resolve users by name (pass numeric `--uid` / `--gid`)
+- Limit reads on macOS beyond the hidden paths: Seatbelt limits writes,
+  reads outside the policy stay open
 
 Layer agent-jail with the right tool when you need more.
 
@@ -324,7 +329,7 @@ python3 tests/unix-socket.py                 # real connections + fallback contr
 ./tests/pidns.sh                            # 7 PID-namespace probes: PID 2 under init, /proc,
                                             #   kill, leftovers, SIGTERM, SIGKILL and the
                                             #   128 + signal status (Linux only)
-./tests/darwin.sh                           # 10 Sandbox-kext probes (macOS only)
+./tests/darwin.sh                           # 13 Sandbox-kext probes (macOS only)
 ./tests/edge.sh                             # 17 edge cases: SBPL injection,
                                             #   dotdot paths, stdin/stdout
                                             #   size, fork-bomb reaping,

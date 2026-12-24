@@ -6,8 +6,8 @@ strongest mechanism the host offers at runtime and reports what it cannot
 enforce.
 
 - Files: a mount namespace (Linux with unprivileged user namespaces),
-  Landlock (Linux 5.13+), the uid switch (root), Seatbelt (macOS: denies
-  hidden paths, allows the rest).
+  Landlock (Linux 5.13+), the uid switch (root), Seatbelt (macOS: limits
+  writes, denies hidden paths, leaves other reads open).
 - Network: a seccomp handler (Linux 5.9+, the default Docker container
   included), a network namespace (Linux with user namespaces), Seatbelt
   (macOS).
@@ -76,9 +76,11 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   directories (`/lib`, `/lib64`, also where they are links into `/usr`),
   `/proc`, `/dev/null`. Without the loader's directories the launch fails
   with `agent-jail: exec failed`.
-- On macOS, Seatbelt allows everything by default: `hidden` paths are
-  denied, while `readOnly` and `readWrite` grant nothing beyond the
-  default (a `readOnly` path stays writable).
+- On macOS, Seatbelt limits writes to `readWrite`, the temp folders
+  (`/private/tmp`, `$TMPDIR`'s per-user folder) and the usual devices, and
+  denies `hidden` paths; reads start from `(allow default)`, so paths
+  outside the policy stay readable. `notEnforced` reports that, so
+  `require: "all"` refuses a policy with file rules there.
 - The launcher changes the host: `readWrite` paths are created when
   missing (mode 0700), existing `hidden` paths are set to mode 0700 where
   the caller may change them. A `readOnly` path that does not exist stops

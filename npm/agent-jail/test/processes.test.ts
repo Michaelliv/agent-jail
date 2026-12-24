@@ -41,8 +41,8 @@ function killAll(...markers: string[]): void {
   for (const m of markers) for (const pid of findProcesses("sleep", m)) process.kill(pid, "SIGKILL");
 }
 
-async function start(script: string, options: SpawnOptions = {}): Promise<JailedProcess> {
-  return spawn("/bin/sh", ["-c", script], policy(), { cwd: work, stdio: ["ignore", "pipe", "pipe"], ...options });
+async function start(script: string, options: SpawnOptions = {}, jailPolicy: JailPolicy = policy()): Promise<JailedProcess> {
+  return spawn("/bin/sh", ["-c", script], jailPolicy, { cwd: work, stdio: ["ignore", "pipe", "pipe"], ...options });
 }
 
 function exited(j: JailedProcess): Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string }> {
@@ -132,5 +132,12 @@ describe.skipIf(!linux)("processes", () => {
     expect(init).toBe("agent-jail");
     // init, sh, ls and grep.
     expect(Number(count)).toBeLessThanOrEqual(5);
+  });
+
+  test("the PID namespace does not depend on file rules", async () => {
+    if (!pidNamespace) return;
+    const noFiles: JailPolicy = { files: { readOnly: [], readWrite: [] }, network: { mode: "open" }, identity, require: "best-effort" };
+    const r = await exited(await start("echo $$; cat /proc/1/comm", {}, noFiles));
+    expect(r.stdout.trim().split("\n")).toEqual(["2", "agent-jail"]);
   });
 });

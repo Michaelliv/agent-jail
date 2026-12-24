@@ -15,7 +15,9 @@ fi
 require_tools sh cat echo true id
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP" 2>/dev/null' EXIT
+# A folder outside the temp folders, which stay writable under the write limit.
+OUTSIDE=$(mktemp -d "$HOME/.agent-jail-darwin.XXXXXX")
+trap 'rm -rf "$TMP" "$OUTSIDE" 2>/dev/null' EXIT
 
 # ── Real isolation: --hide is kernel-enforced ──────────────────────
 
@@ -71,6 +73,39 @@ test_ro_works_without_best_effort() {
   [[ $? -eq 0 ]] && ok "exited 0" || fail "wrong exit"
 }
 
+# ── Write limit: writes only under --rw, the temp folders and devices ─
+
+test_ro_blocks_write() {
+  echo "test: --ro blocks writes, inside the temp folder too"
+  mkdir -p "$TMP/ro"
+  echo "before" > "$TMP/ro/data"
+  "$BIN" --ro "$TMP/ro" -- "$SH" -c "echo pwned > $TMP/ro/data" 2>/dev/null || true
+  current=$(cat "$TMP/ro/data")
+  [[ "$current" == "before" ]] && ok "write blocked" || fail "got: $current"
+}
+
+test_ungranted_write_blocked() {
+  echo "test: a write outside --rw and the temp folders fails"
+  mkdir -p "$TMP/wsp"
+  echo "before" > "$OUTSIDE/data"
+  "$BIN" --rw "$TMP/wsp" -- "$SH" -c "echo pwned > $OUTSIDE/data; echo new > $OUTSIDE/new" 2>/dev/null || true
+  current=$(cat "$OUTSIDE/data")
+  if [[ "$current" == "before" && ! -e "$OUTSIDE/new" ]]; then
+    ok "writes blocked"
+  else
+    fail "data=$current new=$(cat "$OUTSIDE/new" 2>&1)"
+  fi
+}
+
+test_rw_and_tmpdir_writable() {
+  echo "test: --rw, \$TMPDIR and /dev/null stay writable"
+  rm -rf "$TMP/wsp" && mkdir -p "$TMP/wsp"
+  tmpfile="${TMPDIR%/}/agent-jail-darwin-$$"
+  out=$("$BIN" --rw "$TMP/wsp" -- "$SH" -c "echo a > $TMP/wsp/f && echo b > $tmpfile && echo c > /dev/null && cat $TMP/wsp/f $tmpfile" 2>&1)
+  rm -f "$tmpfile"
+  [[ "$out" == $'a\nb' ]] && ok "wrote all three" || fail "got '$out'"
+}
+
 # ── Symlink resolution ─────────────────────────────────────────────
 
 test_realpath_resolves_tmp() {
@@ -110,26 +145,21 @@ test_stdout_passthrough() {
   [[ "$out" == "hello sandbox" ]] && ok "got '$out'" || fail "got '$out'"
 }
 
-# ── Known limitation: no PID-namespace equivalent on macOS ─────────
+# ── Processes the command leaves behind ────────────────────────────
 #
-# XNU has no analogue of Linux PID namespaces, so background processes
-# the sandboxed child forks can outlive the agent-jail invocation. We
-# pin this as a known boundary of the macOS backend so a reviewer reads
-# the behavior intentionally instead of mistaking it for a bug.
+# XNU has no PID namespace; agent-jail kills the command's process group
+# when the command exits, so a background child of the command ends with
+# it (processes that leave the group with setsid/setpgid are not covered).
 
-test_known_limit_background_process_outlives_parent() {
-  echo "test: [known macOS limit] backgrounded child survives agent-jail exit"
-  marker="ajdarwin-limit-$$-$RANDOM"
-  "$BIN" --rw "$TMP" -- \
-    "$SH" -c "exec -a $marker /bin/sleep 30 &" >/dev/null 2>&1
+test_background_process_ends_with_command() {
+  echo "test: a backgrounded child ends when the command exits"
+  pid=$("$BIN" --rw "$TMP" -- "$SH" -c 'sleep 30 >/dev/null 2>&1 & echo $!' 2>/dev/null)
   sleep 0.5
-  if pgrep -f "$marker" >/dev/null 2>&1; then
-    # Expected: child survived. Clean up and pass.
-    pkill -f "$marker" 2>/dev/null
-    ok "confirmed: macOS has no PID-namespace, background children outlive agent-jail"
+  if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+    ok "background child $pid ended with the command"
   else
-    # Unexpected: either XNU changed or we acquired PID-ns somehow.
-    fail "unexpected: background child did NOT outlive agent-jail"
+    [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null
+    fail "background child '$pid' outlived agent-jail"
   fi
 }
 
@@ -140,10 +170,13 @@ test_hide_blocks_write
 test_rw_allows_write
 test_rw_and_hide_compose
 test_ro_works_without_best_effort
+test_ro_blocks_write
+test_ungranted_write_blocked
+test_rw_and_tmpdir_writable
 test_realpath_resolves_tmp
 test_exit_code_propagates
 test_signal_propagates
 test_stdout_passthrough
-test_known_limit_background_process_outlives_parent
+test_background_process_ends_with_command
 
 summary_and_exit

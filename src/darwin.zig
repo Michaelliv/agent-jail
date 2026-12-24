@@ -8,35 +8,45 @@
 //! framework alternative (sandbox_init_with_parameters) is SPI with no
 //! API contract, and the kernel mechanism is identical either way.
 //!
-//! The profile vocabulary maps directly:
+//! The profile starts from "(allow default)": SBPL has no default-deny
+//! that leaves the child able to reach /usr/lib, /System, dyld and the
+//! dynamic linker cache, so reads stay open outside the hidden paths.
+//! Writes are limited: with any path verb the profile denies every write,
+//! then allows writes where the sandbox needs them, then renders the verbs:
+//!   (deny file-write*)                     every write
+//!   (allow file-write* (subpath ...))      the temp folders: /private/tmp
+//!                                          and the resolved $TMPDIR (its
+//!                                          per-user /private/var/folders
+//!                                          folder when it lies there)
+//!   (allow file-write* (literal ...))      the devices a shell writes:
+//!                                          /dev/null, /dev/zero, /dev/tty,
+//!                                          /dev/random, /dev/urandom,
+//!                                          /dev/dtracehelper, /dev/fd/*
 //!   --rw PATH   →  (allow file-read* file-write* (subpath "<realpath>"))
-//!   --ro PATH   →  (allow file-read*             (subpath "<realpath>"))
+//!   --ro PATH   →  (allow file-read* (subpath "<realpath>"))
+//!                  (deny file-write* (subpath "<realpath>"))
 //!   --hide PATH →  (deny  file-read* file-write* (subpath "<realpath>"))
 //!   --list PATH →  no-op. On macOS, default-allow already permits
 //!                  `openat(PATH, O_DIRECTORY)`. The flag exists only
 //!                  for Linux parity; accepting it on both platforms
 //!                  lets callers write one set of arguments.
+//! Reads of paths outside the verbs stay allowed; the probe reports that
+//! limit.
 //!
 //! Rule order matters: SBPL evaluates later-wins for overlapping subpaths,
-//! so the rules are rendered from the shortest resolved path to the
-//! longest, and on the same path the hide comes last. The more specific
-//! path wins either way: `--hide /data --rw /data/workspaces/own` opens the
-//! own workspace while its peers stay denied, and `--rw $HOME --hide
-//! $HOME/.config/app` keeps the hidden folder denied inside the read-write
-//! home.
+//! so the rules go from general to specific: the write denial and the
+//! temp and device allowances first, then the verbs from the shortest
+//! resolved path to the longest, and on the same path the hide comes last.
+//! The more specific path wins either way: `--hide /data --rw
+//! /data/workspaces/own` opens the own workspace while its peers stay
+//! denied, `--rw $HOME --hide $HOME/.config/app` keeps the hidden folder
+//! denied inside the read-write home, and `--rw /work --ro /work/vendor`
+//! keeps the vendored tree read-only.
 //!
 //! `realpath(3)` is mandatory: the kernel matches against the resolved
 //! path, not the symlink. /tmp is a symlink to /private/tmp on every Mac,
 //! so a profile that mentions /tmp without resolving silently has no
 //! effect. realpath collapses the symlink chain.
-//!
-//! "(allow default)" + targeted denies is the only model that lets the
-//! sandboxed child reach /usr/lib, /System, dyld, and the dynamic linker
-//! cache. SBPL has no analogue to Landlock's default-deny + grant pattern
-//! that doesn't break almost every binary. agent-jail's --hide is the
-//! security primitive on Darwin; --rw / --ro are advisory passthroughs
-//! that the kernel honors but doesn't actively need (they're already
-//! reachable under default).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -64,7 +74,20 @@ pub const Policy = struct {
     unix_sockets: []const []const u8 = &.{},
     /// Network rules; null leaves the network open.
     network: ?Network = null,
+    /// The caller's $TMPDIR, writable under the write limit with its
+    /// per-user folder; null for none.
+    tmpdir: ?[]const u8 = null,
+
+    fn hasPathRules(self: Policy) bool {
+        return self.rw.len > 0 or self.ro.len > 0 or self.hide.len > 0 or self.list.len > 0;
+    }
 };
+
+/// The devices a shell and common tools open for writing.
+const writable_devices =
+    \\(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper") (subpath "/dev/fd"))
+    \\
+;
 
 /// The limited network (policy `none` or `endpoints`), rendered as:
 ///   (deny network*)                          every socket operation
@@ -93,6 +116,21 @@ pub fn renderProfile(arena: std.mem.Allocator, policy: Policy) Error![]const u8 
 
     try buf.appendSlice(arena, "(version 1)\n(allow default)\n");
 
+    // The write limit and its allowances come first, so every verb below
+    // overrides them (see the header comment).
+    if (policy.hasPathRules()) {
+        try buf.appendSlice(arena, "(deny file-write*)\n");
+        try writeRule(arena, &buf, "allow", "file-write*", "/private/tmp");
+        if (policy.tmpdir) |t| {
+            var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (realpath(t, &resolved_buf)) |resolved| {
+                if (!std.mem.eql(u8, resolved, "/private/tmp"))
+                    try writeRule(arena, &buf, "allow", "file-write*", userTempFolder(resolved));
+            } else |_| {}
+        }
+        try buf.appendSlice(arena, writable_devices);
+    }
+
     // Shorter paths first, so a rule on a path inside another one comes
     // after it and wins; on the same path read-only, then read-write, then
     // hide, so the hide wins (see the header comment).
@@ -106,7 +144,10 @@ pub fn renderProfile(arena: std.mem.Allocator, policy: Policy) Error![]const u8 
     for (policy.hide) |p| try addRule(arena, &rules, .hide, p);
     std.mem.sort(PathRule, rules.items, {}, PathRule.lessThan);
     for (rules.items) |r| switch (r.kind) {
-        .read_only => try writeRule(arena, &buf, "allow", "file-read*", r.path),
+        .read_only => {
+            try writeRule(arena, &buf, "allow", "file-read*", r.path);
+            try writeRule(arena, &buf, "deny", "file-write*", r.path);
+        },
         .read_write => try writeRule(arena, &buf, "allow", "file-read* file-write*", r.path),
         .hide => try writeRule(arena, &buf, "deny", "file-read* file-write*", r.path),
     };
@@ -142,6 +183,25 @@ fn writeUnixSockets(arena: std.mem.Allocator, buf: *std.ArrayList(u8), paths: []
             try buf.appendSlice(arena, ")))\n");
         }
     }
+}
+
+/// The folder of `resolved_tmpdir` that becomes writable: the per-user
+/// folder /private/var/folders/XX/NAME when $TMPDIR lies inside one (its
+/// T, C and 0 folders hold the user's temp and cache files), else
+/// $TMPDIR itself.
+fn userTempFolder(resolved_tmpdir: []const u8) []const u8 {
+    const root = "/private/var/folders/";
+    if (!std.mem.startsWith(u8, resolved_tmpdir, root)) return resolved_tmpdir;
+    var end = root.len;
+    var parts: usize = 0;
+    while (end < resolved_tmpdir.len) : (end += 1) {
+        if (resolved_tmpdir[end] == '/') {
+            parts += 1;
+            if (parts == 2) break;
+        }
+    }
+    if (parts == 0 or end == root.len) return resolved_tmpdir;
+    return resolved_tmpdir[0..end];
 }
 
 const PathRule = struct {
@@ -327,12 +387,62 @@ test "hidden paths win over the grant around them, grants inside a hidden path o
     try std.testing.expectEqualStrings(
         \\(version 1)
         \\(allow default)
+        \\(deny file-write*)
+        \\(allow file-write* (subpath "/private/tmp"))
+        \\(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper") (subpath "/dev/fd"))
         \\(allow file-read* file-write* (subpath "/usr"))
         \\(allow file-read* file-write* (subpath "/usr/bin"))
         \\(deny file-read* file-write* (subpath "/usr/bin"))
         \\(deny file-read* file-write* (subpath "/usr/share"))
         \\(allow file-read* (subpath "/usr/share/doc"))
+        \\(deny file-write* (subpath "/usr/share/doc"))
         \\(allow file-read* file-write* (subpath "/usr/share/man"))
         \\
     , out);
+}
+
+test "path verbs limit writes: temp folders and devices stay writable, read-only paths inside read-write ones do not" {
+    for ([_][*:0]const u8{ "/usr/share/doc", "/usr" }) |p| {
+        if (std.c.access(p, 0) != 0) return error.SkipZigTest;
+    }
+    const out = try renderProfile(std.testing.allocator, .{ .rw = &.{"/usr"}, .ro = &.{"/usr/share/doc"}, .hide = &.{} });
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(
+        \\(version 1)
+        \\(allow default)
+        \\(deny file-write*)
+        \\(allow file-write* (subpath "/private/tmp"))
+        \\(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper") (subpath "/dev/fd"))
+        \\(allow file-read* file-write* (subpath "/usr"))
+        \\(allow file-read* (subpath "/usr/share/doc"))
+        \\(deny file-write* (subpath "/usr/share/doc"))
+        \\
+    , out);
+
+    // Hidden paths alone limit writes too; a list-only path as well.
+    const hide_only = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{"/usr"} });
+    defer std.testing.allocator.free(hide_only);
+    try std.testing.expect(std.mem.indexOf(u8, hide_only, "(deny file-write*)\n") != null);
+    const list_only = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .list = &.{"/"} });
+    defer std.testing.allocator.free(list_only);
+    try std.testing.expect(std.mem.indexOf(u8, list_only, "(deny file-write*)\n") != null);
+
+    // Without path verbs (network or socket rules only) writes stay open.
+    const net_only = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{}, .network = .{} });
+    defer std.testing.allocator.free(net_only);
+    try std.testing.expect(std.mem.indexOf(u8, net_only, "file-write") == null);
+}
+
+test "TMPDIR is writable through its per-user folder" {
+    try std.testing.expectEqualStrings("/private/var/folders/zz/abc_123", userTempFolder("/private/var/folders/zz/abc_123/T"));
+    try std.testing.expectEqualStrings("/private/var/folders/zz/abc_123", userTempFolder("/private/var/folders/zz/abc_123"));
+    try std.testing.expectEqualStrings("/Users/u/tmp", userTempFolder("/Users/u/tmp"));
+
+    // /usr stands in for a resolved $TMPDIR that exists on every test host.
+    if (std.c.access("/usr", 0) != 0) return error.SkipZigTest;
+    const out = try renderProfile(std.testing.allocator, .{ .rw = &.{}, .ro = &.{}, .hide = &.{"/nonexistent-agent-jail"}, .tmpdir = "/usr" });
+    defer std.testing.allocator.free(out);
+    const tmp = std.mem.indexOf(u8, out, "(allow file-write* (subpath \"/private/tmp\"))\n").?;
+    const user = std.mem.indexOf(u8, out, "(allow file-write* (subpath \"/usr\"))\n").?;
+    try std.testing.expect(user > tmp);
 }

@@ -182,7 +182,12 @@ pub fn decide(host: Host, p: Policy, force: Force) Report {
     const is_macos = std.mem.eql(u8, host.os, "macos");
 
     if (is_macos) {
-        if (p.hasFileRules()) r.files = .seatbelt;
+        if (p.hasFileRules()) {
+            r.files = .seatbelt;
+            // The profile limits writes to the read-write paths, but reads
+            // start from (allow default): only hidden paths are unreadable.
+            r.add("files: paths outside the policy stay readable (Seatbelt allows reads by default and denies only hidden paths)");
+        }
         if (p.network.limited()) {
             if (seatbelt_network_built) r.network = .seatbelt else r.add("network: this launcher has no Seatbelt network rules");
             if (p.network == .endpoints and p.network.endpoints.allow_loopback_listen)
@@ -273,15 +278,15 @@ pub fn writeJson(w: *std.Io.Writer, host: Host, report: ?Report) std.Io.Writer.E
     try s.objectField("host");
     try s.beginObject();
     inline for (.{
-        .{ "os", host.os },                              .{ "arch", host.arch },
-        .{ "kernel", host.kernel },                      .{ "root", host.root },
-        .{ "landlockAbi", host.landlock_abi },           .{ "userNamespaces", host.user_namespaces },
-        .{ "pidNamespace", host.pid_namespace },         .{ "mountNamespace", host.mount_namespace },
+        .{ "os", host.os },                                .{ "arch", host.arch },
+        .{ "kernel", host.kernel },                        .{ "root", host.root },
+        .{ "landlockAbi", host.landlock_abi },             .{ "userNamespaces", host.user_namespaces },
+        .{ "pidNamespace", host.pid_namespace },           .{ "mountNamespace", host.mount_namespace },
         .{ "networkNamespaces", host.network_namespaces }, .{ "namespaceRedirect", host.namespace_redirect },
-        .{ "seccompFilter", host.seccomp_filter },       .{ "seccompNotify", host.seccomp_notify },
-        .{ "seccompAddfd", host.seccomp_addfd },         .{ "seccompAddfdSend", host.seccomp_addfd_send },
-        .{ "conntrack", host.conntrack },                .{ "capNetAdmin", host.cap_net_admin },
-        .{ "capSysPtrace", host.cap_sys_ptrace },        .{ "gvisor", host.gvisor },
+        .{ "seccompFilter", host.seccomp_filter },         .{ "seccompNotify", host.seccomp_notify },
+        .{ "seccompAddfd", host.seccomp_addfd },           .{ "seccompAddfdSend", host.seccomp_addfd_send },
+        .{ "conntrack", host.conntrack },                  .{ "capNetAdmin", host.cap_net_admin },
+        .{ "capSysPtrace", host.cap_sys_ptrace },          .{ "gvisor", host.gvisor },
         .{ "container", host.container },
     }) |kv| {
         try s.objectField(kv[0]);
@@ -395,6 +400,24 @@ test "macOS: Seatbelt for files and network, never redirects" {
     try std.testing.expectEqual(FilesMechanism.seatbelt, r.files);
     try std.testing.expectEqual(NetworkMechanism.seatbelt, r.network);
     try std.testing.expect(!r.redirects);
+}
+
+test "macOS: reads outside the policy are reported, writes are enforced" {
+    var h = linux_host;
+    h.os = "macos";
+    for ([_]Policy{
+        .{ .read_only = &.{"/usr"}, .read_write = &.{"/work"}, .hidden = &.{"/work/.env"} },
+        .{ .read_write = &.{"/work"} },
+        .{ .hidden = &.{"/data"} },
+    }) |p| {
+        const r = decide(h, p, .auto);
+        try std.testing.expectEqual(FilesMechanism.seatbelt, r.files);
+        try std.testing.expectEqual(@as(usize, 1), r.notEnforced().len);
+        try std.testing.expect(std.mem.startsWith(u8, r.notEnforced()[0], "files: paths outside the policy stay readable"));
+    }
+    const none = decide(h, .{}, .auto);
+    try std.testing.expectEqual(FilesMechanism.none, none.files);
+    try std.testing.expectEqual(@as(usize, 0), none.notEnforced().len);
 }
 
 test "user namespaces: files by the mount namespace" {
