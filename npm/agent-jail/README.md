@@ -6,7 +6,8 @@ strongest mechanism the host offers at runtime and reports what it cannot
 enforce.
 
 - Files: a mount namespace (Linux with unprivileged user namespaces),
-  Landlock (Linux 5.13+), the uid switch (root), Seatbelt (macOS).
+  Landlock (Linux 5.13+), the uid switch (root), Seatbelt (macOS: denies
+  hidden paths, allows the rest).
 - Network: a seccomp handler (Linux 5.9+, the default Docker container
   included), a network namespace (Linux with user namespaces), Seatbelt
   (macOS).
@@ -25,7 +26,8 @@ This installs the platform-specific binary via `optionalDependencies`.
 One of `agent-jail-linux-x64`, `agent-jail-linux-arm64`,
 `agent-jail-darwin-x64`, `agent-jail-darwin-arm64` will be installed;
 the rest are skipped by npm's `os`/`cpu` gating. The launcher is found
-through `AGENT_JAIL_BIN`, then the platform package of the same version.
+through `AGENT_JAIL_BIN`, then the platform package of the same version,
+then `zig-out/bin/agent-jail` when the package is used from a git checkout.
 
 ## Policy and spawn
 
@@ -34,13 +36,13 @@ import { spawn, probe, report, type JailPolicy } from "agent-jail";
 
 const policy: JailPolicy = {
   files: {
-    readOnly: ["/usr", "/etc"],    // readable and executable trees
-    readWrite: [workspace],        // readable and writable trees
+    readOnly: ["/usr", "/bin", "/lib", "/lib64", "/etc", "/proc"], // readable and executable trees
+    readWrite: [workspace, "/dev/null"], // readable and writable trees
     listOnly: ["/"],               // directories that may be listed, not read through
     hidden: [`${workspace}/.secrets`], // denied even inside a granted tree
   },
   network: { mode: "open" },       // or { mode: "none" }, or endpoints (below)
-  identity: { uid: 1001, gid: 1001 }, // Linux, when started as root
+  identity: { uid: 1001, gid: 1001 }, // needs root; otherwise reported in notEnforced
   require: "all",                  // or "best-effort"
 };
 
@@ -58,7 +60,9 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   three entries: the launcher uses descriptors 3 and 4). `options` takes
   `cwd`, `env`, `stdio` and `detached`. It resolves to
   `{ process, onRefused }`: `process` is the launcher's `ChildProcess`,
-  which exits with the command's status.
+  which exits with the command's status. What the launcher refuses after
+  the probe (a relative path, a missing `readOnly` path) shows as its
+  exit status (2 or 1) and a line on its stderr, not as a rejection.
 - With `require: "all"`, a limit no mechanism enforces on this host makes
   `spawn` reject with a `JailError` whose `report` names it; with
   `"best-effort"` the command starts and the launcher prints one warning
@@ -67,6 +71,18 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   the mount namespace, the uid switch and Seatbelt (the more specific path
   wins); where Landlock alone enforces the file rules it stays readable
   (inside a list-only path: listable), which `notEnforced` reports.
+- Under the mount namespace a path outside the policy does not exist, so
+  the policy names what the command needs: the dynamic loader's
+  directories (`/lib`, `/lib64`, also where they are links into `/usr`),
+  `/proc`, `/dev/null`. Without the loader's directories the launch fails
+  with `agent-jail: exec failed`.
+- On macOS, Seatbelt allows everything by default: `hidden` paths are
+  denied, while `readOnly` and `readWrite` grant nothing beyond the
+  default (a `readOnly` path stays writable).
+- The launcher changes the host: `readWrite` paths are created when
+  missing (mode 0700), existing `hidden` paths are set to mode 0700 where
+  the caller may change them. A `readOnly` path that does not exist stops
+  the launch (exit status 1) unless `require` is `"best-effort"`.
 
 ## Processes
 
@@ -83,22 +99,26 @@ process.kill(-jailed.process.pid!, "SIGTERM"); // the command gets SIGTERM
 process.kill(-jailed.process.pid!, "SIGKILL"); // later, if it is still running
 ```
 
-A SIGKILL to the launcher kills the command too. With the PID namespace
-every process of the tree ends with it; without it (a default Docker
-container) processes the command started keep running.
+On Linux a SIGKILL to the launcher kills the command too. With the PID
+namespace every process of the tree ends with it; without it (a default
+Docker container) processes the command started keep running. On macOS
+the launcher kills the command's process group when the command exits,
+and a SIGKILL to the launcher leaves the command running.
 
 ## Probe and report
 
 ```ts
 const r = await probe(policy);
+// as root on a host with user namespaces:
 // { files: "mount-namespace", network: "none", redirects: false, notEnforced: [] }
 report();      // the last probe result, for a dashboard
 hostReport();  // what the host offers: Landlock ABI, user, PID and network namespaces, seccomp, ...
 ```
 
-`probe` runs `agent-jail --probe` once per policy shape (the network mode,
-whether an identity is set, whether hidden paths lie inside granted ones)
-and returns which mechanism enforces each limit (`files`, `network`),
+`probe` runs `agent-jail --probe` once per policy shape (whether there are
+file rules, whether hidden paths lie inside granted ones, the network
+settings other than the endpoint and Unix sockets, whether an identity is
+set, `require`) and returns which mechanism enforces each limit (`files`, `network`),
 whether other destinations are redirected (`redirects`), and one line per
 limit that was asked for and is not enforced (`notEnforced`). `spawn` calls
 it first.
@@ -106,21 +126,27 @@ it first.
 ## Network modes
 
 - `{ mode: "open" }`: no limit.
-- `{ mode: "none" }`: no connection at all.
+- `{ mode: "none" }`: no connection at all (under the network namespace,
+  Unix socket connections stay open, which `notEnforced` reports).
 - `{ mode: "endpoints", endpoint, redirect, dns, unixSockets?, allowLoopbackListen? }`:
   the processes reach only `endpoint`, a listener the caller owns
   (`{ tcp: { host: "127.0.0.1" | "::1", port } }` or `{ unix: path }`),
   and the listed Unix sockets.
   - `redirect: true`: TCP connections to any other destination arrive at
     the endpoint with a PROXY protocol v2 header carrying the original
-    destination (Linux); otherwise they are refused.
+    destination (Linux; under the network namespace where the kernel
+    takes the nftables redirect); otherwise they are refused.
   - `dns: "synthetic"`: name lookups get addresses from 198.18.0.0/15
     whose names travel in the header (Linux); `"refuse"` refuses them.
-  - `allowLoopbackListen`: the processes may listen on loopback (dev
-    servers, test runners).
+  - `allowLoopbackListen`: the processes may listen on loopback and
+    connect to their own listeners (dev servers, test runners). Under the
+    network namespace that is the namespace's own loopback; on macOS it
+    opens every loopback port, which `notEnforced` reports.
 
 Refused connections reach `onRefused` as
-`{ protocol, address, port, pid, at }`.
+`{ protocol, address, port, pid, at }` under the seccomp handler only:
+`protocol` is `tcp`, `udp` or `unix`, `port` is absent for Unix sockets,
+`pid` is the process id as the host sees it.
 
 ## agent-jail/testing
 
@@ -140,7 +166,8 @@ exports `parseProxyHeader` and `encodeProxyHeader`.
 
 ## The flag form
 
-The launcher also takes flags, without a policy (no network limits):
+The launcher also takes flags, without a policy (no network limits besides
+the macOS `--unix-socket` allowlist):
 
 ```js
 import { path } from "agent-jail";
