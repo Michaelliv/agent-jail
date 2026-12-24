@@ -123,6 +123,17 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   other TCP connections arrive there with a PROXY protocol v2 header that
   carries the original destination and, for names agent-jail answered
   with a synthetic address (198.18.0.0/15), the name.
+- On Linux with unprivileged user namespaces, a policy's file rules are
+  enforced by a **mount namespace** (`files: "mount-namespace"`), with
+  Landlock inside it where present: the child gets a new root (a
+  read-only tmpfs) holding only the policy's paths, read-only paths as
+  read-only mounts, list-only paths as empty directories that list only
+  the granted entries below them, and hidden paths inside a granted tree
+  covered by an empty read-only directory or file. Every other path does
+  not exist for the sandbox. A working directory outside the policy is
+  replaced by `/` with a warning on stderr. Without Landlock,
+  `/proc/PID/root` of the uid's processes outside the sandbox stays
+  reachable (reported in `notEnforced`). The flag form does not use it.
 - `agent-jail/testing` exports `startReferenceEndpoint`, a listener that
   records each connection with its header and can forward it to the
   original destination, for tests and local development.
@@ -213,8 +224,11 @@ python3 tests/unix-socket.py                 # real connections + fallback contr
                                             #   size, fork-bomb reaping,
                                             #   weird unicode, path-max, ...
 
-# Network limit: the four Linux setups back to back (direct, docker run
-# with no flags, docker run without Landlock, network namespace)
+# Policy API: files, network, capabilities (npm and bun install from a
+# local registry, git over HTTP, HTTPS and SSH, curl, node, python3) in the
+# four Linux setups back to back (direct, docker run with no flags, docker
+# run without Landlock, network namespace). The ssh session test needs the
+# test SSH server, built from tests/sshd with Go's module cache.
 ./tests/run-linux-setups.sh
 
 # Root-only probes (prove the sandbox actually isolates):

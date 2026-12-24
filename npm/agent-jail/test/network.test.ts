@@ -357,6 +357,8 @@ describe.skipIf(!linux)("capabilities", () => {
   let registry: HttpServer;
   let registryPort = 0;
   let tarball: Buffer;
+  /** User agents of the tarball downloads the registry served. */
+  const tarballClients: string[] = [];
   let https: HttpsServer | undefined;
   let httpsPort = 0;
   let sshd: ReturnType<typeof Bun.spawn> | undefined;
@@ -452,6 +454,7 @@ describe.skipIf(!linux)("capabilities", () => {
         return;
       }
       if (req.url === "/aj-local-pkg/-/aj-local-pkg-1.0.0.tgz") {
+        tarballClients.push(String(req.headers["user-agent"] ?? ""));
         res.setHeader("content-type", "application/octet-stream");
         res.end(tarball);
         return;
@@ -551,6 +554,7 @@ describe.skipIf(!linux)("capabilities", () => {
         `--no-audit --no-fund --no-update-notifier --loglevel=error aj-local-pkg >/dev/null && node -e 'console.log(require("aj-local-pkg"))'`,
     );
     expect(r.stdout).toBe("local pkg ok\n");
+    expect(tarballClients.some((ua) => ua.startsWith("npm/"))).toBe(true);
   }, 90_000);
 
   test("bun install from a local registry", async () => {
@@ -561,6 +565,7 @@ describe.skipIf(!linux)("capabilities", () => {
         `${process.execPath} -e 'console.log(require("aj-local-pkg"))'`,
     );
     expect(r.stdout).toBe("local pkg ok\n");
+    expect(tarballClients.some((ua) => ua.startsWith("Bun/"))).toBe(true);
   }, 90_000);
 
   test.skipIf(!has("ssh"))("ssh reaches an SSH server through the endpoint", async () => {

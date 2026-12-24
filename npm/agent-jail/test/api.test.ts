@@ -46,7 +46,7 @@ describe("probe and report", () => {
     expect(r.network).toBe("none");
     expect(r.redirects).toBe(false);
     expect(Array.isArray(r.notEnforced)).toBe(true);
-    if (process.platform === "linux") expect(["landlock", "uid-only", "none"]).toContain(r.files);
+    if (process.platform === "linux") expect(["mount-namespace", "landlock", "uid-only", "none"]).toContain(r.files);
     if (process.platform === "darwin") expect(r.files).toBe("seatbelt");
     expect(report()).toEqual(r);
     const host = hostReport();
