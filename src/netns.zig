@@ -566,9 +566,7 @@ pub const Relay = struct {
         defer self.gpa.free(pfds);
         const children = handler.watchChildren();
         while (true) {
-            var status: u32 = 0;
-            const w: isize = @bitCast(linux.waitpid(child, &status, linux.W.NOHANG));
-            if (w == child) return status;
+            if (handler.reap(child)) |status| return status;
             var n: usize = 0;
             for (self.listeners.fds[0..self.listeners.len]) |fd| {
                 pfds[n] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };

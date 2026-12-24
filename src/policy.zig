@@ -65,7 +65,38 @@ pub const Policy = struct {
         return self.read_only.len > 0 or self.read_write.len > 0 or
             self.list_only.len > 0 or self.hidden.len > 0;
     }
+
+    /// What a mechanism that can only grant (Landlock) leaves open of the
+    /// hidden paths: those inside a read-only or read-write path stay
+    /// readable; those inside a list-only path only (`listOnly: ["/"]`) keep
+    /// their entries listable; hidden paths outside every grant are closed.
+    pub fn hiddenUnderGrants(self: Policy) HiddenUnderGrants {
+        var result: HiddenUnderGrants = .none;
+        for (self.hidden) |h| {
+            if (underAny(h, self.read_only) or underAny(h, self.read_write)) return .readable;
+            if (underAny(h, self.list_only)) result = .listable;
+        }
+        return result;
+    }
 };
+
+pub const HiddenUnderGrants = enum { none, listable, readable };
+
+/// True when `path` is one of `grants` or lies below one.
+fn underAny(path: []const u8, grants: []const []const u8) bool {
+    const p = trimSlash(path);
+    for (grants) |g_raw| {
+        const g = trimSlash(g_raw);
+        if (g.len == 0) return true; // the root
+        if (std.mem.eql(u8, p, g)) return true;
+        if (p.len > g.len and std.mem.startsWith(u8, p, g) and p[g.len] == '/') return true;
+    }
+    return false;
+}
+
+fn trimSlash(path: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, path, "/");
+}
 
 pub const Error = error{ InvalidPolicy, OutOfMemory };
 
@@ -306,4 +337,17 @@ test "malformed policies are rejected" {
     for (bad) |json| {
         try std.testing.expectError(error.InvalidPolicy, parseForTest(a, json));
     }
+}
+
+test "hidden paths under grants: readable, listable or closed" {
+    const read: Policy = .{ .read_write = &.{"/home/u/"}, .list_only = &.{"/"}, .hidden = &.{"/home/u/.data"} };
+    try std.testing.expectEqual(HiddenUnderGrants.readable, read.hiddenUnderGrants());
+    const root: Policy = .{ .read_only = &.{"/"}, .hidden = &.{"/etc/secret"} };
+    try std.testing.expectEqual(HiddenUnderGrants.readable, root.hiddenUnderGrants());
+    const list: Policy = .{ .read_only = &.{"/usr"}, .list_only = &.{"/"}, .hidden = &.{"/data"} };
+    try std.testing.expectEqual(HiddenUnderGrants.listable, list.hiddenUnderGrants());
+    const closed: Policy = .{ .read_only = &.{"/usr"}, .read_write = &.{"/work"}, .hidden = &.{ "/workspace", "/data" } };
+    try std.testing.expectEqual(HiddenUnderGrants.none, closed.hiddenUnderGrants());
+    const none: Policy = .{ .read_only = &.{"/"} };
+    try std.testing.expectEqual(HiddenUnderGrants.none, none.hiddenUnderGrants());
 }

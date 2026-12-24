@@ -192,7 +192,7 @@ fn runPolicy(gpa: std.mem.Allocator, parsed: *Args.Parsed, p: policy.Policy, std
         }
     }
 
-    const plan = sandbox.pickPlan(parsed.*);
+    const plan = sandbox.pickPlanWith(parsed.*, host.pid_namespace);
     const ids: sandbox.Ids = .{ .uid = parsed.uid orelse 0, .gid = parsed.gid orelse parsed.uid orelse 0 };
     sandbox.applyPermissions(parsed.*, ids) catch |err| {
         try stderr.print("agent-jail: applyPermissions failed: {s}\n", .{@errorName(err)});

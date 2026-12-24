@@ -17,11 +17,13 @@
 //!                  for Linux parity; accepting it on both platforms
 //!                  lets callers write one set of arguments.
 //!
-//! Rule order matters on macOS too: deny rules go FIRST, then rw/ro
-//! carve out exceptions. SBPL evaluates later-wins for overlapping
-//! subpaths, so an allow at `/data/workspaces/japanika` correctly
-//! overrides a deny at `/data`. This order lets callers say
-//! `--hide /data --rw /data/workspaces/own` and get exactly that.
+//! Rule order matters: SBPL evaluates later-wins for overlapping subpaths,
+//! so the rules are rendered from the shortest resolved path to the
+//! longest, and on the same path the hide comes last. The more specific
+//! path wins either way: `--hide /data --rw /data/workspaces/own` opens the
+//! own workspace while its peers stay denied, and `--rw $HOME --hide
+//! $HOME/.config/app` keeps the hidden folder denied inside the read-write
+//! home.
 //!
 //! `realpath(3)` is mandatory: the kernel matches against the resolved
 //! path, not the symlink. /tmp is a symlink to /private/tmp on every Mac,
@@ -91,14 +93,23 @@ pub fn renderProfile(arena: std.mem.Allocator, policy: Policy) Error![]const u8 
 
     try buf.appendSlice(arena, "(version 1)\n(allow default)\n");
 
-    // Order: hides first, then rw/ro carve out exceptions. SBPL
-    // evaluates in order and later rules override earlier ones for
-    // overlapping subpaths. So `--hide /data --rw /data/workspaces/own`
-    // renders deny-then-allow, and the nested allow wins for the own
-    // workspace while peers stay denied.
-    for (policy.hide) |p| try writeRule(arena, &buf, "deny", "file-read* file-write*", p);
-    for (policy.rw) |p| try writeRule(arena, &buf, "allow", "file-read* file-write*", p);
-    for (policy.ro) |p| try writeRule(arena, &buf, "allow", "file-read*", p);
+    // Shorter paths first, so a rule on a path inside another one comes
+    // after it and wins; on the same path read-only, then read-write, then
+    // hide, so the hide wins (see the header comment).
+    var rules: std.ArrayList(PathRule) = .empty;
+    defer {
+        for (rules.items) |r| arena.free(r.path);
+        rules.deinit(arena);
+    }
+    for (policy.ro) |p| try addRule(arena, &rules, .read_only, p);
+    for (policy.rw) |p| try addRule(arena, &rules, .read_write, p);
+    for (policy.hide) |p| try addRule(arena, &rules, .hide, p);
+    std.mem.sort(PathRule, rules.items, {}, PathRule.lessThan);
+    for (rules.items) |r| switch (r.kind) {
+        .read_only => try writeRule(arena, &buf, "allow", "file-read*", r.path),
+        .read_write => try writeRule(arena, &buf, "allow", "file-read* file-write*", r.path),
+        .hide => try writeRule(arena, &buf, "deny", "file-read* file-write*", r.path),
+    };
     // `--list` is a no-op on macOS (see header comment).
 
     if (policy.network) |net| {
@@ -133,20 +144,36 @@ fn writeUnixSockets(arena: std.mem.Allocator, buf: *std.ArrayList(u8), paths: []
     }
 }
 
+const PathRule = struct {
+    kind: enum { read_only, read_write, hide },
+    /// The resolved path, owned by the caller's allocator.
+    path: []const u8,
+
+    fn lessThan(_: void, a: PathRule, b: PathRule) bool {
+        if (a.path.len != b.path.len) return a.path.len < b.path.len;
+        return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+    }
+};
+
+/// Resolve `path` and add its rule. Missing paths are silently skipped —
+/// matches Linux behavior where --ro on a nonexistent path is filtered out
+/// and --hide is documented as a no-op on missing paths. The kernel doesn't
+/// need a rule for a path that doesn't exist anyway.
+fn addRule(arena: std.mem.Allocator, rules: *std.ArrayList(PathRule), kind: @FieldType(PathRule, "kind"), path: []const u8) Error!void {
+    var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = realpath(path, &resolved_buf) catch return;
+    const owned = try arena.dupe(u8, resolved);
+    errdefer arena.free(owned);
+    try rules.append(arena, .{ .kind = kind, .path = owned });
+}
+
 fn writeRule(
     arena: std.mem.Allocator,
     buf: *std.ArrayList(u8),
     verb: []const u8,
     operations: []const u8,
-    path: []const u8,
+    resolved: []const u8,
 ) Error!void {
-    var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
-    // Missing paths are silently skipped — matches Linux behavior where
-    // --ro on a nonexistent path is filtered out and --hide is documented
-    // as a no-op on missing paths. The kernel doesn't need a rule for a
-    // path that doesn't exist anyway.
-    const resolved = realpath(path, &resolved_buf) catch return;
-
     try buf.print(arena, "({s} {s} (subpath ", .{ verb, operations });
     try writeQuoted(arena, buf, resolved);
     try buf.appendSlice(arena, "))\n");
@@ -280,4 +307,32 @@ test "unix socket endpoint and listed sockets follow the network denial" {
     const allow = std.mem.indexOf(u8, out, "(allow network-outbound (remote unix-socket (literal \"").?;
     try std.testing.expect(allow > deny);
     try std.testing.expect(std.mem.indexOf(u8, out, "(deny network-outbound (remote unix-socket))") == null);
+}
+
+test "hidden paths win over the grant around them, grants inside a hidden path over it" {
+    // System paths with no symbolic links on Linux and macOS, so realpath
+    // keeps them.
+    for ([_][*:0]const u8{ "/usr/share/doc", "/usr/share/man", "/usr/bin" }) |p| {
+        if (std.c.access(p, 0) != 0) return error.SkipZigTest;
+    }
+    // A read-write tree, a hidden folder inside it and a read-only folder
+    // inside that; a read-write folder inside the hidden one; one path both
+    // granted and hidden.
+    const out = try renderProfile(std.testing.allocator, .{
+        .rw = &.{ "/usr/bin", "/usr/share/man", "/usr" },
+        .ro = &.{"/usr/share/doc"},
+        .hide = &.{ "/usr/share", "/usr/bin" },
+    });
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(
+        \\(version 1)
+        \\(allow default)
+        \\(allow file-read* file-write* (subpath "/usr"))
+        \\(allow file-read* file-write* (subpath "/usr/bin"))
+        \\(deny file-read* file-write* (subpath "/usr/bin"))
+        \\(deny file-read* file-write* (subpath "/usr/share"))
+        \\(allow file-read* (subpath "/usr/share/doc"))
+        \\(allow file-read* file-write* (subpath "/usr/share/man"))
+        \\
+    , out);
 }

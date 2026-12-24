@@ -89,6 +89,17 @@ describe.skipIf(!linux)("files", () => {
     expect(r.stdout).toBe("");
   });
 
+  test("hidden paths left open are reported in notEnforced", async () => {
+    // Landlock only grants: without the mount namespace or the uid switch, a hidden path inside a grant stays open.
+    const left = mechanism === "landlock" && !root;
+    const inGrant = (await probe(policy())).notEnforced.filter((l) => l.startsWith("files: hidden paths inside a granted path"));
+    expect(inGrant.length).toBe(left ? 1 : 0);
+    const listed = (await probe({ ...policy(), files: { readOnly: system, readWrite: [work], listOnly: ["/"], hidden: [outside] } })).notEnforced;
+    expect(listed.filter((l) => l.startsWith("files: the entries of hidden paths inside a list-only path")).length).toBe(left ? 1 : 0);
+    const closed = (await probe({ ...policy(), files: { readOnly: system, readWrite: [work], hidden: [outside] } })).notEnforced;
+    expect(closed.filter((l) => l.includes("hidden paths"))).toEqual([]);
+  });
+
   test("the mount namespace shows only the policy's paths", async () => {
     if (mechanism !== "mount-namespace") return;
     const r = await run(`[ -e ${outside} ] || echo outside-absent; [ -e /var ] || echo var-absent; ls -a ${hidden}; ls / | tr '\\n' ' '`);

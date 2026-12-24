@@ -239,7 +239,7 @@ describe.skipIf(!linux)("inheritance", () => {
     }
   }, 30_000);
 
-  test("a process left after the launcher exits cannot connect directly", async () => {
+  test("a process the command leaves behind ends with it and never connects directly", async () => {
     const marker = join(work, "after-exit.txt");
     const before = ep.connections.length;
     let canaryHits = 0;

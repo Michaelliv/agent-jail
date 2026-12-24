@@ -108,12 +108,14 @@ export interface RefusedConnection {
   at: Date;
 }
 
-/** The child-process options callers use today. */
-export type SpawnOptions = Pick<NodeSpawnOptions, "cwd" | "env" | "stdio">;
+/** The child-process options of the launcher. With `detached: true` the launcher leads its own process group, so the
+ *  caller can signal the group (`process.kill(-pid, signal)`), as for any detached child: the launcher forwards SIGTERM,
+ *  SIGINT, SIGHUP and SIGQUIT to the command, and a SIGKILL to the launcher kills the command too. */
+export type SpawnOptions = Pick<NodeSpawnOptions, "cwd" | "env" | "stdio" | "detached">;
 
 export interface JailedProcess {
   /** The launcher's process; after the launcher applies the limits it waits for the command and exits with its
-   *  status. Its stdio are the command's. */
+   *  status. Its stdio are the command's. When the command exits, every process it left behind is ended (Linux). */
   process: ChildProcess;
   /** Called for each refused connection: the hint to the agent and the log. */
   onRefused(callback: (refused: RefusedConnection) => void): void;
@@ -177,6 +179,26 @@ export const path: string = (() => {
   }
 })();
 
+/** True when `path` is one of `grants` or lies below one. */
+function underAny(path: string, grants: string[] | undefined): boolean {
+  const p = path.replace(/\/+$/, "");
+  return (grants ?? []).some((raw) => {
+    const g = raw.replace(/\/+$/, "");
+    return g === "" || p === g || p.startsWith(`${g}/`);
+  });
+}
+
+/** What a mechanism that can only grant (Landlock) leaves open of the hidden paths (the launcher's
+ *  `hiddenUnderGrants`): readable inside a read-only or read-write path, listable inside a list-only path. */
+function hiddenUnderGrants(f: JailPolicy["files"]): "none" | "listable" | "readable" {
+  let result: "none" | "listable" | "readable" = "none";
+  for (const h of f.hidden ?? []) {
+    if (underAny(h, f.readOnly) || underAny(h, f.readWrite)) return "readable";
+    if (underAny(h, f.listOnly)) result = "listable";
+  }
+  return result;
+}
+
 /** The parts of a policy the probe's decision depends on. */
 function shapeKey(policy: JailPolicy): string {
   const f = policy.files;
@@ -186,16 +208,24 @@ function shapeKey(policy: JailPolicy): string {
     n.mode === "endpoints"
       ? { mode: n.mode, redirect: n.redirect, dns: n.dns, listen: n.allowLoopbackListen ?? false }
       : { mode: n.mode };
-  return JSON.stringify({ hasFiles, net, identity: policy.identity !== undefined, require: policy.require });
+  return JSON.stringify({ hasFiles, hidden: hiddenUnderGrants(f), net, identity: policy.identity !== undefined, require: policy.require });
 }
 
-/** The policy the probe decides on: the shape of `policy`, with no paths, so probing never touches the file system. */
+/** The policy the probe decides on: the shape of `policy`, with placeholder paths, so probing never touches the file
+ *  system. */
 function probePolicy(policy: JailPolicy): JailPolicy {
   const f = policy.files;
   const hasFiles = f.readOnly.length + f.readWrite.length + (f.listOnly?.length ?? 0) + (f.hidden?.length ?? 0) > 0;
   const n = policy.network;
+  const hidden = hiddenUnderGrants(f);
+  const files: JailPolicy["files"] =
+    hidden === "readable"
+      ? { readOnly: ["/"], readWrite: [], hidden: ["/hidden"] }
+      : hidden === "listable"
+        ? { readOnly: [], readWrite: [], listOnly: ["/"], hidden: ["/hidden"] }
+        : { readOnly: hasFiles ? ["/"] : [], readWrite: [] };
   return {
-    files: { readOnly: hasFiles ? ["/"] : [], readWrite: [] },
+    files,
     network: n.mode === "endpoints" ? { ...n, unixSockets: [] } : n,
     ...(policy.identity ? { identity: policy.identity } : {}),
     require: policy.require,
@@ -302,6 +332,7 @@ export async function spawn(command: string, args: string[], policy: JailPolicy,
   const child = spawnChild(bin, ["--policy-fd", "3", "--refused-fd", "4", "--", command, ...args], {
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
     ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.detached !== undefined ? { detached: options.detached } : {}),
     stdio: [...stdio, "pipe", "pipe"] as StdioOptions,
   });
   const callbacks: Array<(refused: RefusedConnection) => void> = [];

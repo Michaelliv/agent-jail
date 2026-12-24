@@ -34,7 +34,7 @@ Three verbs describe what the sandbox can do with a path:
 |---|---|
 | `--rw PATH` | Sandbox can read and write under `PATH`. Created if missing. Repeatable. |
 | `--ro PATH` | Sandbox can read (and execute) under `PATH`. Enforced by Landlock or the macOS Sandbox kext. Repeatable. |
-| `--hide PATH` | Sandbox can't touch `PATH`. Enforced by Landlock (default-deny), the macOS Sandbox kext, or POSIX uid-switch. Repeatable. |
+| `--hide PATH` | Sandbox can't touch `PATH`. Enforced by the macOS Sandbox kext (the more specific path wins: a hidden folder inside an `--rw` tree stays denied, an `--rw` folder inside a hidden tree is open), the uid switch (0700, owned by the caller), or Landlock (default-deny) when `PATH` lies outside every granted path: Landlock only grants, so inside an `--rw`/`--ro` tree it cannot deny. Repeatable. |
 
 Plus one shorthand and some operational knobs:
 
@@ -58,8 +58,25 @@ from host support and flags.
 |---|---|---|
 | **uid switch** | `--uid N` and caller is root | `setgroups(0)` / `setresgid` / `setresuid` in the child before exec; POSIX permission check enforces the boundary. Works on any UNIX kernel. |
 | **Landlock** | `--rw` / `--ro` / `--system-ro` on Linux 5.13+ with the LSM enabled | Kernel-enforced path-beneath rules applied in the child before exec. Works **unprivileged** — no root, no caps, no `--privileged` container flag. The only mechanism that works on Render, Fly, and other managed platforms. |
-| **PID namespace** | Any sandboxing flags on Linux with unprivileged user namespaces enabled (default on most distros + container runtimes) | Double-fork through `unshare(CLONE_NEWUSER \| CLONE_NEWNS \| CLONE_NEWPID)` so the child runs as PID 1 in a fresh PID namespace. The child's `/proc` only shows its own subtree, and `kill(2)` can only reach processes it itself spawned — sibling agents and the host are invisible and unreachable. |
+| **PID namespace** | Any sandboxing flags on Linux with unprivileged user namespaces enabled (default on most distros; not in a default Docker container, whose seccomp profile refuses them) | Double-fork through `unshare(CLONE_NEWUSER \| CLONE_NEWNS \| CLONE_NEWPID)`: agent-jail's init is PID 1 of a fresh PID namespace, mounts that namespace's `/proc`, and runs the command as PID 2. The command's `/proc` only shows its own subtree, and `kill(2)` can only reach processes it itself spawned — sibling agents and the host are invisible and unreachable. When the command exits, init exits with its status and the kernel ends every other process of the namespace (background jobs, daemons, orphans). The command keeps its uid inside. |
 | **Sandbox kext** | Any path verb on macOS | Renders an SBPL profile from `--rw`/`--ro`/`--hide` and exec's `sandbox-exec(1)`. The macOS kernel honors the rules the same way it does for Chromium and Docker. Works unprivileged. |
+
+### Processes the command leaves behind
+
+Every process a sandboxed command starts ends when the command exits, and
+agent-jail exits with the command's status:
+
+- With the PID namespace, the kernel ends the namespace's processes when
+  init exits after the command.
+- Without it (Linux), agent-jail is the tree's subreaper (orphans become its
+  children) and kills every process left when the command exits; on macOS
+  it kills the command's process group.
+
+SIGTERM, SIGINT, SIGHUP and SIGQUIT sent to agent-jail are forwarded to
+the command's process group (through init with the PID namespace). A
+SIGKILL to agent-jail kills the command too (the parent-death signal); with
+the PID namespace every process of the tree ends with it, without it only
+the command does, and processes it started keep running.
 
 ### Strict vs. best-effort
 
@@ -134,6 +151,17 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   replaced by `/` with a warning on stderr. Without Landlock,
   `/proc/PID/root` of the uid's processes outside the sandbox stays
   reachable (reported in `notEnforced`). The flag form does not use it.
+- Where Landlock alone enforces the file rules (`files: "landlock"`, no
+  user namespaces and no uid switch), hidden paths inside a read-only or
+  read-write path stay readable, and the entries of hidden paths inside a
+  list-only path (`listOnly: ["/"]`) stay listable: Landlock only grants.
+  Both are reported in `notEnforced`, so `require: "all"` refuses such a
+  policy there.
+- `spawn(..., { detached: true })` makes the launcher lead its own process
+  group, as for any detached child: `process.kill(-pid, "SIGTERM")` reaches
+  the command through the launcher, and a later `SIGKILL` to the group
+  does not leave the command running (see "Processes the command leaves
+  behind").
 - `agent-jail/testing` exports `startReferenceEndpoint`, a listener that
   records each connection with its header and can forward it to the
   original destination, for tests and local development.
@@ -154,8 +182,9 @@ Refused attempts (seccomp handler) reach `onRefused` as
 the next connection fails; it never connects directly. Known limits of
 the seccomp handler: datagrams to pathname Unix sockets through
 `sendmsg` are not checked; a redirected socket reports the endpoint as its
-peer (`getpeername`) and loses socket options set before `connect`; a
-process left running after the launcher exits can no longer connect.
+peer (`getpeername`) and loses socket options set before `connect`. A
+process that outlives the launcher (only possible after a SIGKILL to the
+launcher on a host without the PID namespace) can no longer connect.
 
 ## What it doesn't do
 
@@ -217,18 +246,20 @@ python3 tests/unix-socket.py                 # real connections + fallback contr
 ./tests/security.sh                         # 27 probes (4 root-only)
 ./tests/harder.sh                           # 18 adversarial (4 root-only)
 ./tests/landlock.sh                         # 11 Landlock-backend probes
-./tests/pidns.sh                            # 4 PID-namespace probes (Linux only)
+./tests/pidns.sh                            # 7 PID-namespace probes: PID 2 under init, /proc,
+                                            #   kill, leftovers, SIGTERM and SIGKILL (Linux only)
 ./tests/darwin.sh                           # 10 Sandbox-kext probes (macOS only)
 ./tests/edge.sh                             # 17 edge cases: SBPL injection,
                                             #   dotdot paths, stdin/stdout
                                             #   size, fork-bomb reaping,
                                             #   weird unicode, path-max, ...
 
-# Policy API: files, network, capabilities (npm and bun install from a
-# local registry, git over HTTP, HTTPS and SSH, curl, node, python3) in the
-# four Linux setups back to back (direct, docker run with no flags, docker
-# run without Landlock, network namespace). The ssh session test needs the
-# test SSH server, built from tests/sshd with Go's module cache.
+# Policy API: files, network, processes, capabilities (npm and bun install
+# from a local registry, git over HTTP, HTTPS and SSH, curl, node, python3)
+# in the four Linux setups back to back (direct, docker run with no flags,
+# docker run without Landlock, network namespace). The ssh session test
+# needs the test SSH server, built from tests/sshd with Go's module cache;
+# the consumer typecheck (setup 1) needs AGENT_JAIL_TSC and AGENT_JAIL_TYPES.
 ./tests/run-linux-setups.sh
 
 # Root-only probes (prove the sandbox actually isolates):

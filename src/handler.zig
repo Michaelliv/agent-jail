@@ -578,7 +578,7 @@ fn onSigchld(_: linux.SIG) callconv(.c) void {
 }
 
 /// Reap every exited process; the direct child's status when it exited.
-fn reap(child: i32) ?u32 {
+pub fn reap(child: i32) ?u32 {
     var result: ?u32 = null;
     while (true) {
         var status: u32 = 0;

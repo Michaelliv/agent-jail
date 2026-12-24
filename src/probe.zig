@@ -210,6 +210,14 @@ pub fn decide(host: Host, p: Policy, force: Force) Report {
                 r.add("files: without Landlock, processes of the same uid outside the sandbox expose their files through /proc/PID/root");
         } else if (host.landlock_abi >= 1) {
             r.files = .landlock;
+            // Landlock only grants: below a granted path it cannot deny a
+            // hidden one. The uid switch keeps them closed (0700, owned by
+            // the caller); without it they stay open.
+            if (!uid_switch) switch (p.hiddenUnderGrants()) {
+                .none => {},
+                .readable => r.add("files: hidden paths inside a granted path stay readable (Landlock cannot deny below a grant; the mount namespace or a uid switch hides them)"),
+                .listable => r.add("files: the entries of hidden paths inside a list-only path stay listable (Landlock cannot deny below a grant; the mount namespace or a uid switch hides them)"),
+            };
         } else {
             r.files = if (uid_switch) .@"uid-only" else .none;
             r.add(if (uid_switch)
@@ -404,4 +412,28 @@ test "report JSON carries every field" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\"network\":\"seccomp-handler\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"landlockAbi\":8") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"notEnforced\":[]") != null);
+}
+
+test "Landlock without a uid switch reports hidden paths inside a grant" {
+    var h = linux_host;
+    h.mount_namespace = false;
+    h.root = false;
+    const inside = decide(h, .{ .read_write = &.{"/home/u"}, .hidden = &.{"/home/u/.data"} }, .auto);
+    try std.testing.expectEqual(FilesMechanism.landlock, inside.files);
+    try std.testing.expectEqual(@as(usize, 1), inside.notEnforced().len);
+    try std.testing.expect(std.mem.startsWith(u8, inside.notEnforced()[0], "files: hidden paths inside a granted path stay readable"));
+    const listed = decide(h, .{ .read_only = &.{"/usr"}, .list_only = &.{"/"}, .hidden = &.{"/data"} }, .auto);
+    try std.testing.expectEqual(@as(usize, 1), listed.notEnforced().len);
+    try std.testing.expect(std.mem.startsWith(u8, listed.notEnforced()[0], "files: the entries of hidden paths inside a list-only path stay listable"));
+    const outside = decide(h, .{ .read_only = &.{"/usr"}, .hidden = &.{"/data"} }, .auto);
+    try std.testing.expectEqual(@as(usize, 0), outside.notEnforced().len);
+    // The uid switch and the mount namespace hide them.
+    h.root = true;
+    const switched = decide(h, .{ .read_write = &.{"/home/u"}, .hidden = &.{"/home/u/.data"}, .identity = .{ .uid = 1001, .gid = 1001 } }, .auto);
+    try std.testing.expectEqual(@as(usize, 0), switched.notEnforced().len);
+    h.root = false;
+    h.mount_namespace = true;
+    const mounted = decide(h, .{ .read_write = &.{"/home/u"}, .hidden = &.{"/home/u/.data"} }, .auto);
+    try std.testing.expectEqual(FilesMechanism.@"mount-namespace", mounted.files);
+    try std.testing.expectEqual(@as(usize, 0), mounted.notEnforced().len);
 }

@@ -16,9 +16,9 @@
  * await ep.close();
  */
 import { connect as netConnect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
-import { type ProxyHeader, parseProxyHeader } from "./proxy-header.ts";
+import { type ProxyHeader, parseProxyHeader } from "./proxy-header.js";
 
-export { encodeProxyHeader, parseProxyHeader, type ProxyAddress, type ProxyHeader, PP2_TYPE_AGENT_JAIL_PID, PP2_TYPE_AUTHORITY, PROXY_V2_SIGNATURE } from "./proxy-header.ts";
+export { encodeProxyHeader, parseProxyHeader, type ProxyAddress, type ProxyHeader, PP2_TYPE_AGENT_JAIL_PID, PP2_TYPE_AUTHORITY, PROXY_V2_SIGNATURE } from "./proxy-header.js";
 
 export interface ReferenceEndpointOptions {
   /** Where to listen; default a free TCP port on 127.0.0.1. */
