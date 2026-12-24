@@ -1,7 +1,7 @@
 # agent-jail
 
 A portable sandbox for spawning untrusted subprocesses: files everywhere,
-the process tree on Linux, and the network through a policy.
+the process tree on Linux, and the network (flags or a policy).
 
 One binary, no runtime dependencies: ~380 KB static on Linux (musl
 targets), ~250 KB on macOS. Picks the strongest backend available at
@@ -261,7 +261,7 @@ launcher on a host without the PID namespace) can no longer connect.
 ## What it doesn't do
 
 agent-jail covers filesystem isolation (everywhere), process-tree
-isolation (Linux) and, through a policy, network limits. It explicitly
+isolation (Linux) and network limits (flags or a policy). It explicitly
 does NOT:
 
 - Filter the network by destination: a limited network (`--policy-fd` or
