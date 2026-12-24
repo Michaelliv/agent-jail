@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const policy_mod = @import("policy.zig");
 const landlock = @import("landlock.zig");
 const pidns = @import("pidns.zig");
+const mountns = @import("mountns.zig");
 const netns = @import("netns.zig");
 const seccomp = @import("seccomp.zig");
 
@@ -37,6 +38,9 @@ pub const Host = struct {
     user_namespaces: bool = false,
     /// unshare(user + mount + PID) with a /proc mount works (agent-jail's PID namespace layer).
     pid_namespace: bool = false,
+    /// In such namespaces a new root holding only granted paths can be built
+    /// and entered (tmpfs, open_tree, move_mount, mount_setattr, pivot_root).
+    mount_namespace: bool = false,
     /// unshare(user + network) works and loopback can be brought up inside.
     network_namespaces: bool = false,
     /// An nftables redirect rule can be installed inside such a namespace and
@@ -128,6 +132,7 @@ pub fn detect(network: bool) Host {
 
     h.landlock_abi = landlock.probeAbi() catch 0;
     h.pid_namespace = pidns.probe();
+    h.mount_namespace = mountns.probe();
     if (network) {
         const ns = netns.probe();
         h.network_namespaces = ns.namespaces;
@@ -195,7 +200,15 @@ pub fn decide(host: Host, p: Policy, force: Force) Report {
     const uid_switch = p.identity != null and host.root;
     if (p.identity != null and !host.root) r.add("identity: switching to another uid needs root");
     if (p.hasFileRules()) {
-        if (host.landlock_abi >= 1) {
+        // The mount namespace hides every path outside the policy; Landlock,
+        // where present, still applies its rules inside it.
+        if (host.mount_namespace) {
+            r.files = .@"mount-namespace";
+            // Landlock also keeps /proc/PID/root of the uid's processes
+            // outside the sandbox closed.
+            if (host.landlock_abi == 0)
+                r.add("files: without Landlock, processes of the same uid outside the sandbox expose their files through /proc/PID/root");
+        } else if (host.landlock_abi >= 1) {
             r.files = .landlock;
         } else {
             r.files = if (uid_switch) .@"uid-only" else .none;
@@ -255,7 +268,7 @@ pub fn writeJson(w: *std.Io.Writer, host: Host, report: ?Report) std.Io.Writer.E
         .{ "os", host.os },                              .{ "arch", host.arch },
         .{ "kernel", host.kernel },                      .{ "root", host.root },
         .{ "landlockAbi", host.landlock_abi },           .{ "userNamespaces", host.user_namespaces },
-        .{ "pidNamespace", host.pid_namespace },
+        .{ "pidNamespace", host.pid_namespace },         .{ "mountNamespace", host.mount_namespace },
         .{ "networkNamespaces", host.network_namespaces }, .{ "namespaceRedirect", host.namespace_redirect },
         .{ "seccompFilter", host.seccomp_filter },       .{ "seccompNotify", host.seccomp_notify },
         .{ "seccompAddfd", host.seccomp_addfd },         .{ "seccompAddfdSend", host.seccomp_addfd_send },
@@ -294,6 +307,8 @@ const linux_host: Host = .{
     .root = true,
     .landlock_abi = 8,
     .user_namespaces = true,
+    .pid_namespace = true,
+    .mount_namespace = true,
     .network_namespaces = true,
     .namespace_redirect = true,
     .seccomp_filter = true,
@@ -312,7 +327,9 @@ fn endpointsPolicy(redirect: bool) Policy {
 }
 
 test "open network: files by Landlock, nothing for the network" {
-    const r = decide(linux_host, .{ .read_only = &.{"/usr"}, .identity = .{ .uid = 1, .gid = 1 } }, .auto);
+    var h = linux_host;
+    h.mount_namespace = false;
+    const r = decide(h, .{ .read_only = &.{"/usr"}, .identity = .{ .uid = 1, .gid = 1 } }, .auto);
     try std.testing.expectEqual(FilesMechanism.landlock, r.files);
     try std.testing.expectEqual(NetworkMechanism.none, r.network);
     try std.testing.expectEqual(@as(usize, 0), r.notEnforced().len);
@@ -340,6 +357,7 @@ test "no Landlock, no notification, not root: everything is reported" {
     var h = linux_host;
     h.root = false;
     h.landlock_abi = 0;
+    h.mount_namespace = false;
     h.seccomp_notify = false;
     h.network_namespaces = false;
     const r = decide(h, endpointsPolicy(true), .auto);
@@ -353,6 +371,7 @@ test "root without Landlock: uid-only files" {
     if (!handler_built) return error.SkipZigTest;
     var h = linux_host;
     h.landlock_abi = 0;
+    h.mount_namespace = false;
     const r = decide(h, endpointsPolicy(false), .auto);
     try std.testing.expectEqual(FilesMechanism.@"uid-only", r.files);
     try std.testing.expectEqual(NetworkMechanism.@"seccomp-handler", r.network);
@@ -368,6 +387,12 @@ test "macOS: Seatbelt for files and network, never redirects" {
     try std.testing.expectEqual(FilesMechanism.seatbelt, r.files);
     try std.testing.expectEqual(NetworkMechanism.seatbelt, r.network);
     try std.testing.expect(!r.redirects);
+}
+
+test "user namespaces: files by the mount namespace" {
+    const r = decide(linux_host, .{ .read_only = &.{"/usr"}, .read_write = &.{"/work"} }, .auto);
+    try std.testing.expectEqual(FilesMechanism.@"mount-namespace", r.files);
+    try std.testing.expectEqual(@as(usize, 0), r.notEnforced().len);
 }
 
 test "report JSON carries every field" {

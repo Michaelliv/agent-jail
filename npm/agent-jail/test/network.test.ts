@@ -5,12 +5,15 @@
 // mechanism (so a host that cannot enforce cannot pass by skipping); AGENT_JAIL_NETWORK_MECHANISM forces it.
 // AGENT_JAIL_EXPECT_FILES=landlock|uid-only does the same for the file mechanism.
 // AGENT_JAIL_BYPASS_BIN is the bypass program (tests/bypass/bypass.c), needed for the seccomp bypass group.
+// AGENT_JAIL_SSHD_BIN is the test SSH server (tests/sshd), needed for the ssh session and git-over-SSH test.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createSocket, type Socket as UdpSocket } from "node:dgram";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,6 +24,7 @@ const linux = process.platform === "linux";
 const expected = process.env.AGENT_JAIL_EXPECT_NETWORK;
 const expectedFiles = process.env.AGENT_JAIL_EXPECT_FILES;
 const bypassBin = process.env.AGENT_JAIL_BYPASS_BIN;
+const sshdBin = process.env.AGENT_JAIL_SSHD_BIN;
 const root = linux && process.getuid?.() === 0;
 const identity = root ? { uid: Number(process.env.AGENT_JAIL_TEST_UID ?? 1000), gid: Number(process.env.AGENT_JAIL_TEST_GID ?? 1000) } : undefined;
 const has = (tool: string) => {
@@ -61,9 +65,13 @@ interface Result {
 }
 
 async function run(policy: JailPolicy, script: string, during?: (pid: number) => void): Promise<Result> {
+  return runIn(policy, script, {}, during);
+}
+
+async function runIn(policy: JailPolicy, script: string, env: Record<string, string>, during?: (pid: number) => void): Promise<Result> {
   const j = await spawn("/bin/sh", ["-c", script], policy, {
     cwd: work,
-    env: { ...process.env, HOME: work, NO_PROXY: "", no_proxy: "" },
+    env: { ...process.env, HOME: work, NO_PROXY: "", no_proxy: "", ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   const refused: RefusedConnection[] = [];
@@ -346,9 +354,42 @@ describe.skipIf(!linux)("capabilities", () => {
   let ssh: Server;
   let sshPort = 0;
   let sshSaw = "";
+  let registry: HttpServer;
+  let registryPort = 0;
+  let tarball: Buffer;
+  let https: HttpsServer | undefined;
+  let httpsPort = 0;
+  let sshd: ReturnType<typeof Bun.spawn> | undefined;
+  let sshdPort = 0;
+
+  const run = (script: string) => runIn(policy(), script, { TMPDIR: join(work, "tmp") });
+
+  // Serves the bare repository's files (git's dumb HTTP protocol), else "web ok".
+  const serveRepo = (req: IncomingMessage, res: ServerResponse) => {
+    const file = join(gitDir, decodeURIComponent((req.url ?? "/").split("?")[0]));
+    if (req.url?.startsWith("/repo.git") && existsSync(file) && !file.endsWith("/")) {
+      try {
+        res.end(readFileSync(file));
+        return;
+      } catch {}
+    }
+    if (req.url?.startsWith("/repo.git")) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    res.end("web ok\n");
+  };
 
   beforeAll(async () => {
-    forward = await startReferenceEndpoint({ forward: true, resolve: (n) => (n.endsWith(".test") ? "127.0.0.1" : undefined) });
+    mkdirSync(join(work, "tmp"), { recursive: true });
+    if (root && identity) execFileSync("chown", [`${identity.uid}:${identity.gid}`, join(work, "tmp")]);
+    // Only the local servers behind test names are reachable: nothing leaves the machine.
+    forward = await startReferenceEndpoint({
+      forward: true,
+      resolve: (n) => (n.endsWith(".test") ? "127.0.0.1" : undefined),
+      allow: (t) => t.host === "127.0.0.1",
+    });
     gitDir = mkdtempSync(join(tmpdir(), "agent-jail-git-"));
     if (has("git")) {
       const src = join(gitDir, "src");
@@ -357,23 +398,70 @@ describe.skipIf(!linux)("capabilities", () => {
         `git init -q ${src} && cd ${src} && echo hello > README && git -c user.email=t@t -c user.name=t add README && git -c user.email=t@t -c user.name=t commit -qm one && git clone -q --bare ${src} ${gitDir}/repo.git && cd ${gitDir}/repo.git && git update-server-info`,
       ]);
     }
-    web = createHttpServer((req, res) => {
-      const file = join(gitDir, decodeURIComponent((req.url ?? "/").split("?")[0]));
-      if (req.url?.startsWith("/repo.git") && existsSync(file) && !file.endsWith("/")) {
-        try {
-          res.end(readFileSync(file));
-          return;
-        } catch {}
-      }
-      if (req.url?.startsWith("/repo.git")) {
-        res.statusCode = 404;
-        res.end();
-        return;
-      }
-      res.end("web ok\n");
-    });
+    web = createHttpServer(serveRepo);
     await new Promise<void>((r) => web.listen(0, "127.0.0.1", () => r()));
     webPort = (web.address() as { port: number }).port;
+
+    // A test certificate authority and a certificate for the HTTPS git server's names.
+    if (has("openssl")) {
+      const d = join(gitDir, "tls");
+      mkdirSync(d);
+      writeFileSync(join(d, "ext"), "subjectAltName=DNS:git.test,DNS:proxied-git.test\n");
+      const ec = "-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes";
+      execFileSync("sh", [
+        "-c",
+        `cd ${d} && openssl req -x509 ${ec} -keyout ca.key -out ca.pem -days 2 -subj /CN=agent-jail-test-ca 2>/dev/null && ` +
+          `openssl req ${ec} -keyout srv.key -out srv.csr -subj /CN=git.test 2>/dev/null && ` +
+          `openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile ext 2>/dev/null`,
+      ]);
+      copyFileSync(join(d, "ca.pem"), join(work, "ca.pem"));
+      https = createHttpsServer({ key: readFileSync(join(d, "srv.key")), cert: readFileSync(join(d, "srv.pem")) }, serveRepo);
+      await new Promise<void>((r) => https!.listen(0, "127.0.0.1", () => r()));
+      httpsPort = (https.address() as { port: number }).port;
+    }
+
+    // A one-package npm registry: metadata at /<name>, the tarball below it.
+    const pkg = join(gitDir, "pkg", "package");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "aj-local-pkg", version: "1.0.0", main: "index.js" }));
+    writeFileSync(join(pkg, "index.js"), 'module.exports = "local pkg ok";\n');
+    execFileSync("tar", ["-czf", join(gitDir, "pkg.tgz"), "-C", join(gitDir, "pkg"), "package"]);
+    tarball = readFileSync(join(gitDir, "pkg.tgz"));
+    registry = createHttpServer((req, res) => {
+      const base = `http://registry.test:${registryPort}`;
+      if (req.url === "/aj-local-pkg") {
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            name: "aj-local-pkg",
+            "dist-tags": { latest: "1.0.0" },
+            versions: {
+              "1.0.0": {
+                name: "aj-local-pkg",
+                version: "1.0.0",
+                main: "index.js",
+                dist: {
+                  tarball: `${base}/aj-local-pkg/-/aj-local-pkg-1.0.0.tgz`,
+                  integrity: `sha512-${createHash("sha512").update(tarball).digest("base64")}`,
+                  shasum: createHash("sha1").update(tarball).digest("hex"),
+                },
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/aj-local-pkg/-/aj-local-pkg-1.0.0.tgz") {
+        res.setHeader("content-type", "application/octet-stream");
+        res.end(tarball);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((r) => registry.listen(0, "127.0.0.1", () => r()));
+    registryPort = (registry.address() as { port: number }).port;
+
     ssh = createServer((s) => {
       s.write("SSH-2.0-agent-jail-test\r\n");
       s.on("data", (d) => (sshSaw += d.toString()));
@@ -381,12 +469,31 @@ describe.skipIf(!linux)("capabilities", () => {
     });
     await new Promise<void>((r) => ssh.listen(0, "127.0.0.1", () => r()));
     sshPort = (ssh.address() as { port: number }).port;
+
+    // The test SSH server (tests/sshd), and a key the sandbox logs in with.
+    if (sshdBin && has("ssh") && has("ssh-keygen")) {
+      execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", join(work, "id")]);
+      if (root && identity) execFileSync("chown", [`${identity.uid}:${identity.gid}`, join(work, "id"), join(work, "id.pub")]);
+      sshd = Bun.spawn([sshdBin, "-authorized", join(work, "id.pub"), "-repos", gitDir], { stdout: "pipe", stderr: "inherit" });
+      const reader = (sshd.stdout as ReadableStream<Uint8Array>).getReader();
+      let text = "";
+      while (!text.includes("\n")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += new TextDecoder().decode(value);
+      }
+      reader.releaseLock();
+      sshdPort = Number(text.trim());
+    }
   });
 
   afterAll(async () => {
     await forward?.close();
     web?.close();
+    https?.close();
+    registry?.close();
     ssh?.close();
+    sshd?.kill();
     if (gitDir) rmSync(gitDir, { recursive: true, force: true });
   });
 
@@ -395,25 +502,23 @@ describe.skipIf(!linux)("capabilities", () => {
   test("bash, curl without and with proxy variables", async () => {
     const tcp = (forward.endpoint as { tcp: { port: number } }).tcp;
     const r = await run(
-      policy(),
       `bash -c 'echo bash ok'; curl -s -m 5 http://web.test:${webPort}/; HTTP_PROXY=http://127.0.0.1:${tcp.port} http_proxy=http://127.0.0.1:${tcp.port} curl -s -m 5 http://proxied.test:${webPort}/`,
     );
     expect(r.stdout).toBe("bash ok\nweb ok\nweb ok\n");
   }, 30_000);
 
   test.skipIf(!has("node"))("node fetch", async () => {
-    const r = await run(policy(), `node -e "fetch('http://node.test:${webPort}/').then(r=>r.text()).then(t=>process.stdout.write(t))"`);
+    const r = await run(`node -e "fetch('http://node.test:${webPort}/').then(r=>r.text()).then(t=>process.stdout.write(t))"`);
     expect(r.stdout).toBe("web ok\n");
   }, 30_000);
 
   test.skipIf(!has("python3"))("python3 urllib", async () => {
-    const r = await run(policy(), `python3 -c "import urllib.request,sys;sys.stdout.write(urllib.request.urlopen('http://py.test:${webPort}/').read().decode())"`);
+    const r = await run(`python3 -c "import urllib.request,sys;sys.stdout.write(urllib.request.urlopen('http://py.test:${webPort}/').read().decode())"`);
     expect(r.stdout).toBe("web ok\n");
   }, 30_000);
 
   test("bun fetch and Bun's resolver", async () => {
     const r = await run(
-      policy(),
       `${process.execPath} -e "const r=await fetch('http://bun.test:${webPort}/');process.stdout.write(await r.text());const a=await Bun.dns.lookup('lookup.test');console.log(a[0].address.startsWith('198.1'))"`,
     );
     expect(r.stdout).toBe("web ok\ntrue\n");
@@ -421,13 +526,57 @@ describe.skipIf(!linux)("capabilities", () => {
 
   test.skipIf(!has("git"))("git clone over HTTP", async () => {
     const dest = join(work, "clone");
-    const r = await run(policy(), `git clone -q http://git.test:${webPort}/repo.git ${dest} && cat ${dest}/README`);
+    const r = await run(`git clone -q http://git.test:${webPort}/repo.git ${dest} && cat ${dest}/README`);
     expect(r.stdout).toBe("hello\n");
   }, 30_000);
 
+  test.skipIf(!has("git") || !has("openssl"))("git clone over HTTPS with a test certificate authority, redirected and through proxy settings", async () => {
+    const tcp = (forward.endpoint as { tcp: { port: number } }).tcp;
+    const a = join(work, "clone-https");
+    const b = join(work, "clone-https-proxy");
+    const ca = `GIT_SSL_CAINFO=${join(work, "ca.pem")}`;
+    const r = await run(
+      `${ca} git clone -q https://git.test:${httpsPort}/repo.git ${a} && cat ${a}/README; ` +
+        `${ca} https_proxy=http://127.0.0.1:${tcp.port} git clone -q https://proxied-git.test:${httpsPort}/repo.git ${b} && cat ${b}/README`,
+    );
+    expect(r.stdout).toBe("hello\nhello\n");
+    expect(forward.connections.some((c) => c.header?.authority === "git.test" && c.header.destination?.port === httpsPort)).toBe(true);
+    expect(forward.connections.some((c) => c.proxyRequest?.method === "CONNECT" && c.proxyRequest.target === `proxied-git.test:${httpsPort}`)).toBe(true);
+  }, 60_000);
+
+  test.skipIf(!has("npm"))("npm install from a local registry", async () => {
+    const dir = join(work, "npm-project");
+    const r = await run(
+      `mkdir -p ${dir} && cd ${dir} && npm install --registry http://registry.test:${registryPort}/ --cache ${join(work, "npm-cache")} ` +
+        `--no-audit --no-fund --no-update-notifier --loglevel=error aj-local-pkg >/dev/null && node -e 'console.log(require("aj-local-pkg"))'`,
+    );
+    expect(r.stdout).toBe("local pkg ok\n");
+  }, 90_000);
+
+  test("bun install from a local registry", async () => {
+    const dir = join(work, "bun-project");
+    const r = await run(
+      `mkdir -p ${dir} && cd ${dir} && echo '{"name":"p","version":"1.0.0"}' > package.json && ` +
+        `BUN_CONFIG_REGISTRY=http://registry.test:${registryPort}/ BUN_INSTALL_CACHE_DIR=${join(work, "bun-cache")} ${process.execPath} add aj-local-pkg >/dev/null && ` +
+        `${process.execPath} -e 'console.log(require("aj-local-pkg"))'`,
+    );
+    expect(r.stdout).toBe("local pkg ok\n");
+  }, 90_000);
+
   test.skipIf(!has("ssh"))("ssh reaches an SSH server through the endpoint", async () => {
     sshSaw = "";
-    await run(policy(), `ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p ${sshPort} git@ssh.test true`);
+    await run(`ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p ${sshPort} git@ssh.test true`);
     expect(sshSaw).toStartWith("SSH-2.0-");
   }, 30_000);
+
+  test.skipIf(!sshdBin || !has("ssh") || !has("git"))("ssh and git clone over SSH through the endpoint", async () => {
+    const opts = `-i ${join(work, "id")} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5`;
+    const dest = join(work, "clone-ssh");
+    const r = await run(
+      `ssh ${opts} -p ${sshdPort} git@ssh.test echo hello 2>/dev/null; ` +
+        `GIT_SSH_COMMAND="ssh ${opts}" git clone -q ssh://git@ssh.test:${sshdPort}/repo.git ${dest} 2>/dev/null && cat ${dest}/README`,
+    );
+    expect(r.stdout).toBe("ssh ok: echo hello\nhello\n");
+    expect(forward.connections.some((c) => c.header?.authority === "ssh.test" && c.header.destination?.port === sshdPort)).toBe(true);
+  }, 60_000);
 });

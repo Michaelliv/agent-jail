@@ -28,6 +28,7 @@ const seccomp = @import("seccomp.zig");
 const handler = @import("handler.zig");
 const policy = @import("policy.zig");
 const netns = @import("netns.zig");
+const mountns = @import("mountns.zig");
 
 pub const Ids = struct {
     uid: u32,
@@ -237,9 +238,15 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
             extra.in_user_namespace = plan.pid_isolation;
             extra.network = args.network;
             extra.redirect = report.redirects;
-            if (args.uid != null) extra.identity = .{ .uid = ids.uid, .gid = ids.gid };
         }
     }
+    // The mount namespace layer replaces the root inside the user and mount
+    // namespaces the PID or network namespace layer creates, or enters its own.
+    extra.hide_files = builtin.os.tag == .linux and report.files == .@"mount-namespace";
+    extra.in_mount_namespace = plan.pid_isolation or use_namespace;
+    if (args.uid != null) extra.identity = .{ .uid = ids.uid, .gid = ids.gid };
+    if (args.network == .endpoints) extra.unix_sockets = args.network.endpoints.unix_sockets;
+
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -383,7 +390,8 @@ fn runIntermediate(
     argvz: []?[*:0]const u8,
     extra: *const ChildExtra,
 ) noreturn {
-    pidns.enter() catch |err| {
+    const identity: ?policy.Identity = if (args.uid != null) .{ .uid = ids.uid, .gid = ids.gid } else null;
+    pidns.enter(identity) catch |err| {
         var msg_buf: [160]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &msg_buf,
@@ -454,6 +462,13 @@ const ChildExtra = struct {
     /// handler answers on a stream socket, while glibc drops UDP answers whose
     /// source is not the configured name server.
     use_vc: bool = false,
+    /// Build a root holding only the granted paths (mountns.apply).
+    hide_files: bool = false,
+    /// The PID or network namespace layer already created user and mount
+    /// namespaces.
+    in_mount_namespace: bool = false,
+    /// Unix socket paths the policy allows; they stay visible in that root.
+    unix_sockets: []const []const u8 = &.{},
 };
 
 
@@ -505,6 +520,25 @@ fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const C
         for (l.fds[0..l.len]) |fd| _ = c.close(fd);
         _ = c.close(ctl);
         ctl = -1;
+    }
+
+    if (builtin.os.tag == .linux and extra.hide_files) {
+        if (!extra.in_mount_namespace) mountns.enter(extra.identity) catch |err| {
+            var buf: [128]u8 = undefined;
+            writeStderr(std.fmt.bufPrint(&buf, "agent-jail: mount namespace setup failed ({s})\n", .{@errorName(err)}) catch "agent-jail: mount namespace setup failed\n");
+            c.exit(127);
+        };
+        mountns.apply(.{
+            .read_only = args.ro,
+            .read_write = args.rw,
+            .list_only = args.list,
+            .hidden = args.hide,
+            .sockets = extra.unix_sockets,
+        }, cwdz) catch |err| {
+            var buf: [128]u8 = undefined;
+            writeStderr(std.fmt.bufPrint(&buf, "agent-jail: mount namespace setup failed ({s})\n", .{@errorName(err)}) catch "agent-jail: mount namespace setup failed\n");
+            c.exit(127);
+        };
     }
 
     // Landlock must be applied before the uid switch: landlock_restrict_self

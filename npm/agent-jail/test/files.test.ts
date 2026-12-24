@@ -1,0 +1,121 @@
+// File tests (PLAN 11.1, group Files): each starts a real process under the launcher and checks which paths it
+// could read and write. AGENT_JAIL_EXPECT_FILES=mount-namespace|landlock|uid-only makes the run fail unless the probe
+// reports that mechanism.
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { probe, spawn, type JailPolicy } from "../src/index.ts";
+
+const linux = process.platform === "linux";
+const expectedFiles = process.env.AGENT_JAIL_EXPECT_FILES;
+const root = linux && process.getuid?.() === 0;
+const identity = root ? { uid: Number(process.env.AGENT_JAIL_TEST_UID ?? 1000), gid: Number(process.env.AGENT_JAIL_TEST_GID ?? 1000) } : undefined;
+const system = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/dev", dirname(process.execPath)];
+
+let work: string;
+let readOnlyDir: string;
+let outside: string;
+let hidden: string;
+let mechanism: string;
+
+function policy(): JailPolicy {
+  return {
+    files: { readOnly: [...system, readOnlyDir], readWrite: [work, "/dev/null"], listOnly: ["/"], hidden: [hidden] },
+    network: { mode: "open" },
+    identity,
+    require: "best-effort",
+  };
+}
+
+async function run(script: string, cwd = work): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const j = await spawn("/bin/sh", ["-c", script], policy(), { cwd, env: { ...process.env, HOME: work }, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  j.process.stdout?.on("data", (b) => (stdout += b));
+  j.process.stderr?.on("data", (b) => (stderr += b));
+  const code = await new Promise<number | null>((r) => j.process.on("close", (c) => r(c)));
+  return { code, stdout, stderr };
+}
+
+beforeAll(async () => {
+  // mkdtemp makes 0700 directories: without a file mechanism only the uid switch keeps them closed.
+  work = mkdtempSync(join(tmpdir(), "agent-jail-files-"));
+  readOnlyDir = mkdtempSync(join(tmpdir(), "agent-jail-ro-"));
+  outside = mkdtempSync(join(tmpdir(), "agent-jail-outside-"));
+  writeFileSync(join(readOnlyDir, "file"), "read only\n");
+  writeFileSync(join(outside, "secret"), "outside secret\n");
+  hidden = join(work, "hidden");
+  mkdirSync(hidden);
+  writeFileSync(join(hidden, "secret"), "hidden secret\n");
+  symlinkSync(join(outside, "secret"), join(work, "link"));
+  if (root && identity) {
+    execFileSync("chown", [`${identity.uid}:${identity.gid}`, work]);
+    execFileSync("chmod", ["755", readOnlyDir]);
+  }
+  mechanism = (await probe(policy())).files;
+});
+
+afterAll(() => {
+  for (const d of [work, readOnlyDir, outside]) if (d) rmSync(d, { recursive: true, force: true });
+});
+
+describe.skipIf(!linux)("files", () => {
+  test("the probe reports the expected mechanism", () => {
+    if (expectedFiles) expect(mechanism).toBe(expectedFiles);
+    else expect(["mount-namespace", "landlock", "uid-only"]).toContain(mechanism);
+  });
+
+  test("read-only paths cannot be written, read-write paths can", async () => {
+    const r = await run(`cat ${readOnlyDir}/file; echo x > ${readOnlyDir}/file 2>/dev/null && echo written; echo y > ${work}/new && cat ${work}/new`);
+    expect(r.stdout).toBe("read only\ny\n");
+  });
+
+  test("paths outside the policy cannot be read", async () => {
+    const r = await run(`cat ${outside}/secret 2>/dev/null; ls ${outside} 2>/dev/null`);
+    expect(r.stdout).toBe("");
+  });
+
+  test("a symbolic link or .. out of an allowed tree is refused", async () => {
+    const r = await run(`cat ${work}/link 2>/dev/null; cat ${work}/../${basename(outside)}/secret 2>/dev/null; cd .. && cat ${basename(outside)}/secret 2>/dev/null`);
+    expect(r.stdout).toBe("");
+  });
+
+  test("hidden paths inside an allowed tree cannot be read", async () => {
+    if (mechanism !== "mount-namespace" && !root) return;
+    const r = await run(`cat ${hidden}/secret 2>/dev/null; ls ${hidden} 2>/dev/null`);
+    expect(r.stdout).toBe("");
+  });
+
+  test("the mount namespace shows only the policy's paths", async () => {
+    if (mechanism !== "mount-namespace") return;
+    const r = await run(`[ -e ${outside} ] || echo outside-absent; [ -e /var ] || echo var-absent; ls -a ${hidden}; ls / | tr '\\n' ' '`);
+    expect(r.stdout).toStartWith("outside-absent\nvar-absent\n.\n..\n");
+    // The root lists the granted top-level entries only (and the parents of granted paths, such as /tmp).
+    const top = r.stdout.split("\n")[4].trim().split(" ");
+    const allowed = new Set([...system, readOnlyDir, work].map((p) => p.split("/")[1]));
+    for (const name of top) expect(allowed.has(name)).toBe(true);
+  });
+
+  test("files of processes outside the sandbox stay closed through /proc", async () => {
+    if (mechanism !== "mount-namespace") return;
+    // The test runner has the sandbox's uid; its /proc entry leads to the host's root.
+    const r = await run(`ls /proc/${process.pid}/root/ 2>/dev/null; cat /proc/${process.pid}/root${outside}/secret 2>/dev/null; cat /proc/${process.pid}/cwd/../${basename(outside)}/secret 2>/dev/null`);
+    expect(r.stdout).toBe("");
+  });
+
+  test("a working directory outside the policy is not entered under the mount namespace", async () => {
+    if (mechanism !== "mount-namespace") return;
+    const r = await run("/bin/pwd -P", outside);
+    expect(r.stdout).toBe("/\n");
+    expect(r.stderr).toContain(`the working directory ${outside} is outside the policy`);
+  });
+
+  test("the uid switch keeps another uid's 0700 folder closed", async () => {
+    if (!root) return;
+    const r = await run(`id -u; cat ${outside}/secret 2>/dev/null; ls ${outside} 2>/dev/null`);
+    expect(r.stdout).toBe(`${identity!.uid}\n`);
+  });
+});

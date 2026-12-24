@@ -99,6 +99,8 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Four Linux setups
+        env:
+          SSHD_GOPROXY: https://proxy.golang.org
         run: ./tests/run-linux-setups.sh
 
   cross-compile:

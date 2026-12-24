@@ -28,6 +28,9 @@ export interface ReferenceEndpointOptions {
   /** The address to connect to for a host name (the header's authority, a CONNECT or URL host); undefined: the name
    *  itself. Tests map test names to local servers here, so no lookup leaves the machine. */
   resolve?: (name: string) => string | undefined;
+  /** With `forward`: whether the endpoint may connect to a target (after `resolve`); a refused connection is closed
+   *  and recorded with a `forwardError`. Default: every target. Tests keep everything on the machine with it. */
+  allow?: (target: { host: string; port: number }) => boolean;
   /** Without `forward`: bytes written back once the first bytes after any header arrived (or 1 s passed); the
    *  connection then ends. */
   reply?: string | Buffer;
@@ -163,6 +166,12 @@ export async function startReferenceEndpoint(options: ReferenceEndpointOptions =
     } else {
       rec.forwardError = "no destination: neither a PROXY header nor a proxy request";
       socket.destroy();
+      return;
+    }
+    if (options.allow && !options.allow({ host, port })) {
+      rec.forwardError = `target not allowed: ${host}:${port}`;
+      if (connectReply) socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      else socket.destroy();
       return;
     }
     rec.forwardedTo = { host, port };

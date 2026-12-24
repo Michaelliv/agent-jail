@@ -19,6 +19,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const Identity = @import("policy.zig").Identity;
 
 pub const Error = error{
     /// Kernel doesn't support unprivileged user namespaces (EPERM/ENOSYS).
@@ -49,7 +50,7 @@ pub fn probe() bool {
     if (fork_sig < 0) return false;
     const pid: i32 = @intCast(fork_sig);
     if (pid == 0) {
-        enter() catch linux.exit_group(1);
+        enter(null) catch linux.exit_group(1);
         linux.exit_group(0);
     }
     var status: u32 = 0;
@@ -80,7 +81,7 @@ pub fn probe() bool {
 ///
 /// On failure, the caller should refuse to proceed (we'd otherwise exec
 /// in a half-isolated state, which is worse than no isolation).
-pub fn enter() Error!void {
+pub fn enter(identity: ?Identity) Error!void {
     if (builtin.os.tag != .linux) return error.NotSupported;
 
     const outer_uid = linux.getuid();
@@ -94,9 +95,21 @@ pub fn enter() Error!void {
         };
     }
 
-    try writeIdMap("/proc/self/setgroups", "deny");
-    try writeIdMapNumeric("/proc/self/uid_map", 0, outer_uid, 1);
-    try writeIdMapNumeric("/proc/self/gid_map", 0, outer_gid, 1);
+    if (outer_uid == 0 and identity != null) {
+        // Root maps 0 and the identity's ids to themselves, so the uid
+        // switch still works inside.
+        const id = identity.?;
+        var ubuf: [64]u8 = undefined;
+        var gbuf: [64]u8 = undefined;
+        const umap = if (id.uid != 0) std.fmt.bufPrint(&ubuf, "0 0 1\n{d} {d} 1\n", .{ id.uid, id.uid }) catch return error.MapFailed else "0 0 1\n";
+        const gmap = if (id.gid != 0) std.fmt.bufPrint(&gbuf, "0 0 1\n{d} {d} 1\n", .{ id.gid, id.gid }) catch return error.MapFailed else "0 0 1\n";
+        try writeIdMap("/proc/self/uid_map", umap);
+        try writeIdMap("/proc/self/gid_map", gmap);
+    } else {
+        try writeIdMap("/proc/self/setgroups", "deny");
+        try writeIdMapNumeric("/proc/self/uid_map", 0, outer_uid, 1);
+        try writeIdMapNumeric("/proc/self/gid_map", 0, outer_gid, 1);
+    }
 
     // Make root MS_PRIVATE so the /proc remount stays scoped to this
     // mount namespace. Without this the new procfs can leak back to the
