@@ -92,23 +92,25 @@ pub const Policy = struct {
 };
 
 /// `grants` without the paths that are also hidden: where a path is both
-/// granted and hidden, it is hidden.
+/// granted and hidden, however either is written, it is hidden.
 pub fn withoutHidden(arena: std.mem.Allocator, grants: []const []const u8, hidden: []const []const u8) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (grants) |g| if (!isOneOf(g, hidden)) try out.append(arena, g);
     return out.toOwnedSlice(arena);
 }
 
-/// True when `path` is one of `list` (trailing slashes ignored).
+/// True when `path` is one of `list`, as written (trailing slashes ignored)
+/// or with symbolic links resolved.
 pub fn isOneOf(path: []const u8, list: []const []const u8) bool {
-    for (list) |p| if (paths.isUnder(path, p) and paths.isUnder(p, path)) return true;
+    for (list) |p| if (paths.samePath(path, p)) return true;
     return false;
 }
 
-/// True when `path` is one of `grants` or lies below one, counting only the
-/// grants that are not hidden themselves.
+/// True when `path` is one of `grants` or lies below one, as written or with
+/// symbolic links resolved, counting only the grants that are not hidden
+/// themselves.
 fn underGrant(path: []const u8, grants: []const []const u8, hidden: []const []const u8) bool {
-    for (grants) |g| if (!isOneOf(g, hidden) and paths.isUnder(path, g)) return true;
+    for (grants) |g| if (!isOneOf(g, hidden) and paths.isUnderResolved(path, g)) return true;
     return false;
 }
 

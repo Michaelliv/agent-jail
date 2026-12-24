@@ -3,11 +3,11 @@
 // reports that mechanism.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { probe, spawn, type JailPolicy } from "../src/index.ts";
+import { binaryPath, probe, spawn, type JailPolicy } from "../src/index.ts";
 
 const linux = process.platform === "linux";
 const expectedFiles = process.env.AGENT_JAIL_EXPECT_FILES;
@@ -146,6 +146,57 @@ describe.skipIf(!linux)("files", () => {
     symlinkSync(hidden, link);
     const r = await run(`cat ${hidden}/secret ${link}/secret 2>/dev/null`, work, { ...policy(), files: { ...policy().files, hidden: [link] } });
     expect(r.stdout).toBe("");
+  });
+
+  describe("a grant named through a symbolic link to its parent folder", () => {
+    // base/real/proj holds .env (hidden) and file; base/link leads to base/real. Each shape names the grant and the
+    // hidden file through the link or by the real path.
+    let base: string;
+    const shapes = [
+      ["grant and hidden through the link", "link", "link"],
+      ["grant through the link, hidden by its real path", "link", "real"],
+      ["grant by its real path, hidden through the link", "real", "link"],
+      ["grant and hidden by the real path", "real", "real"],
+    ] as const;
+    // Hidden is enforced under the mount namespace and by the uid switch; Landlock alone must report it.
+    const enforced = () => mechanism === "mount-namespace" || root;
+    const hiddenLines = (notEnforced: string[]) => notEnforced.filter((l) => l.startsWith("files: hidden paths inside a granted path"));
+
+    beforeAll(() => {
+      base = mkdtempSync(join(tmpdir(), "agent-jail-linked-"));
+      mkdirSync(join(base, "real", "proj"), { recursive: true });
+      writeFileSync(join(base, "real", "proj", ".env"), "linked secret\n");
+      writeFileSync(join(base, "real", "proj", "file"), "linked visible\n");
+      symlinkSync(join(base, "real"), join(base, "link"));
+      execFileSync("chmod", ["755", base, join(base, "real"), join(base, "real", "proj")]);
+    });
+
+    afterAll(() => {
+      if (base) rmSync(base, { recursive: true, force: true });
+    });
+
+    for (const [shape, grantVia, hiddenVia] of shapes) {
+      const grant = () => join(base, grantVia, "proj");
+      const hiddenFile = () => join(base, hiddenVia, "proj", ".env");
+      const script = () => `cat ${grant()}/.env 2>/dev/null; cat ${grant()}/file`;
+
+      test(`policy form: ${shape}`, async () => {
+        const p: JailPolicy = { ...policy(), files: { readOnly: system, readWrite: [grant(), "/dev/null"], hidden: [hiddenFile()] } };
+        const notEnforced = hiddenLines((await probe(p)).notEnforced);
+        expect(notEnforced.length).toBe(enforced() ? 0 : 1);
+        const r = await run(script(), grant(), p);
+        if (enforced()) expect(r.stdout).toBe("linked visible\n");
+      });
+
+      test(`flag form: ${shape}`, () => {
+        const flags = [...system.flatMap((s) => ["--ro", s]), "--rw", grant(), "--rw", "/dev/null", "--hide", hiddenFile(), "--require", "best-effort"];
+        if (identity) flags.push("--uid", String(identity.uid), "--gid", String(identity.gid));
+        const probed = spawnSync(binaryPath(), ["--probe", ...flags], { encoding: "utf8" });
+        expect(hiddenLines(JSON.parse(probed.stdout).report.notEnforced).length).toBe(enforced() ? 0 : 1);
+        const r = spawnSync(binaryPath(), [...flags, "--", "/bin/sh", "-c", script()], { cwd: grant(), encoding: "utf8", env: { ...process.env, HOME: grant() } });
+        if (enforced()) expect(r.stdout).toBe("linked visible\n");
+      });
+    }
   });
 
   test("a command started in a hidden directory does not keep it", async () => {

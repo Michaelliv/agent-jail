@@ -16,8 +16,9 @@
 //!   4. hidden paths inside a granted tree get a read-only directory or an
 //!      empty file mounted over them; the directory holds only the mount
 //!      points of the grants inside the hidden path, which are then mounted
-//!      there as in step 2. The symbolic links of a hidden path are resolved
-//!      first, so what it leads to is hidden;
+//!      there as in step 2. A hidden path and the grants are compared with
+//!      their symbolic links resolved, so what a hidden path leads to is
+//!      hidden below every grant it shows under, however either is written;
 //!   5. the new root is made read-only and pivot_root makes it `/`; the old
 //!      root is detached, and the working directory is entered again inside
 //!      the new root.
@@ -129,15 +130,14 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
         .{ .paths = g.list_only, .kind = .list_only },
         .{ .paths = g.hidden, .kind = .hidden },
     };
+    var keeps_root = false;
     for (groups) |grp| for (grp.paths) |p| {
-        var path = normalize(p);
-        if (path.len == 0 or path[0] != '/') continue;
-        if (grp.kind == .hidden) {
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            if (paths.realpath(path, &buf)) |real| path = try arena.dupe(u8, real);
-        }
+        const path = normalize(p);
+        if (path.len == 0 or path[0] != '/' or grp.kind == .hidden) continue;
+        if ((grp.kind == .read_only or grp.kind == .read_write) and path.len == 1) keeps_root = true;
         try entries.append(arena, .{ .path = path, .kind = grp.kind });
     };
+    try addHidden(arena, &entries, g.hidden, keeps_root);
 
     // Shorter paths first: a path's ancestors are mounted before it. On a tie
     // read-write comes after read-only, so it ends up on top, and a hidden
@@ -157,12 +157,10 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
     } else null;
 
     // A grant of the whole root leaves nothing to hide but the hidden paths.
-    for (entries.items) |e| {
-        if ((e.kind == .read_only or e.kind == .read_write) and e.path.len == 1) {
-            try hideInPlace(arena, entries.items);
-            // The directory the process is in may be under a cover now.
-            return enterWorkingDirectory(arena, cwd, old_cwd);
-        }
+    if (keeps_root) {
+        try hideInPlace(arena, entries.items);
+        // The directory the process is in may be under a cover now.
+        return enterWorkingDirectory(arena, cwd, old_cwd);
     }
 
     // 1. Clone the granted trees from the current root.
@@ -238,6 +236,51 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
     if (!ok(linux.pivot_root(".", "."))) return error.PivotRoot;
     if (!ok(linux.umount2(".", MNT_DETACH))) return error.PivotRoot;
     return enterWorkingDirectory(arena, cwd, old_cwd);
+}
+
+/// Add an entry for each place in the new root where a hidden path shows.
+/// The hidden path and each tree grant are resolved the same way (symbolic
+/// links followed); where the resolved hidden path lies below a resolved
+/// grant, the place is the same path below the grant's path as written,
+/// where the grant is mounted. So a hidden path is covered whichever way it
+/// and its grant are written: `--rw /x/link/proj --hide /x/real/proj/.env`
+/// with `/x/link -> /x/real` covers `/x/link/proj/.env`. A grant that is
+/// itself a symbolic link is recreated as a link, so nothing shows below
+/// it. A policy that keeps the current root (`keeps_root`, a grant of `/`)
+/// shows every path where it resolves to. A hidden path that does not exist
+/// has nothing to cover.
+fn addHidden(arena: std.mem.Allocator, entries: *std.ArrayList(Entry), hidden: []const []const u8, keeps_root: bool) Error!void {
+    const grant_count = entries.items.len;
+    for (hidden) |p| {
+        const written = normalize(p);
+        if (written.len == 0 or written[0] != '/') continue;
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real = try arena.dupe(u8, paths.realpath(written, &real_buf) orelse continue);
+        if (keeps_root) {
+            try entries.append(arena, .{ .path = real, .kind = .hidden });
+            continue;
+        }
+        for (0..grant_count) |i| {
+            const grant = entries.items[i];
+            if (grant.kind != .read_only and grant.kind != .read_write and grant.kind != .socket) continue;
+            const grant_z = try arena.dupeZ(u8, grant.path);
+            if (fileType(linux.AT.FDCWD, grant_z, true)) |ty| if (ty == linux.S.IFLNK) continue;
+            var grant_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const grant_real = paths.realpath(grant.path, &grant_buf) orelse continue;
+            if (!paths.isUnder(real, grant_real)) continue;
+            const below = if (grant_real.len == 1) real else real[grant_real.len..];
+            const place = if (below.len == 0)
+                grant.path
+            else if (grant.path.len == 1)
+                below
+            else
+                try std.mem.concat(arena, u8, &.{ grant.path, below });
+            const known = for (entries.items[grant_count..]) |h| {
+                if (std.mem.eql(u8, h.path, place)) break true;
+            } else false;
+            if (!known) try entries.append(arena, .{ .path = place, .kind = .hidden });
+        }
+    }
 }
 
 /// Leave the directory the process is in and enter `cwd` by its path, or

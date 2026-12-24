@@ -19,7 +19,7 @@
  * jailed.onRefused((r) => console.log("refused", r.address, r.port));
  */
 import { type ChildProcess, spawn as spawnChild, type SpawnOptions as NodeSpawnOptions, type StdioOptions } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -182,13 +182,33 @@ export const path: string = (() => {
   }
 })();
 
+/** `path` without trailing slashes, and with its symbolic links resolved when it exists. */
+function pathForms(path: string): string[] {
+  const written = path.replace(/\/+$/, "") || "/";
+  try {
+    return [written, realpathSync.native(written)];
+  } catch {
+    return [written];
+  }
+}
+
+/** True when `path` is `parent` or lies below it, as written or with the symbolic links of both resolved. */
+function isUnder(path: string, parent: string): boolean {
+  const [p, pReal = p] = pathForms(path);
+  const [g, gReal = g] = pathForms(parent);
+  const under = (a: string, b: string) => b === "/" || a === b || a.startsWith(`${b}/`);
+  return under(p, g) || under(pReal, gReal);
+}
+
 /** True when `path` is one of `grants` or lies below one, counting only the grants that are not hidden themselves: the
- *  launcher drops the others. */
+ *  launcher drops the others. Paths match as written or with symbolic links resolved, as in the launcher. */
 function underGrant(path: string, grants: string[] | undefined, hidden: string[]): boolean {
-  const trim = (s: string) => s.replace(/\/+$/, "");
-  const p = trim(path);
-  const dropped = new Set(hidden.map(trim));
-  return (grants ?? []).map(trim).some((g) => !dropped.has(g) && (p === g || p.startsWith(`${g}/`)));
+  const same = (a: string, b: string) => {
+    const [x, xReal = x] = pathForms(a);
+    const [y, yReal = y] = pathForms(b);
+    return x === y || xReal === yReal;
+  };
+  return (grants ?? []).some((g) => !hidden.some((h) => same(g, h)) && isUnder(path, g));
 }
 
 /** What a mechanism that can only grant (Landlock) leaves open of the hidden paths (the launcher's
