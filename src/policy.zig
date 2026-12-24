@@ -79,23 +79,40 @@ pub const Policy = struct {
     /// hidden paths: those inside a read-only or read-write path stay
     /// readable; those inside a list-only path only (`listOnly: ["/"]`) keep
     /// their entries listable; hidden paths outside every grant are closed.
+    /// A grant of a hidden path itself is not given (`withoutHidden`), so it
+    /// leaves nothing open.
     pub fn hiddenUnderGrants(self: Policy) HiddenUnderGrants {
         var result: HiddenUnderGrants = .none;
         for (self.hidden) |h| {
-            if (underAny(h, self.read_only) or underAny(h, self.read_write)) return .readable;
-            if (underAny(h, self.list_only)) result = .listable;
+            if (underGrant(h, self.read_only, self.hidden) or underGrant(h, self.read_write, self.hidden)) return .readable;
+            if (underGrant(h, self.list_only, self.hidden)) result = .listable;
         }
         return result;
     }
 };
 
-pub const HiddenUnderGrants = enum { none, listable, readable };
+/// `grants` without the paths that are also hidden: where a path is both
+/// granted and hidden, it is hidden.
+pub fn withoutHidden(arena: std.mem.Allocator, grants: []const []const u8, hidden: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (grants) |g| if (!isOneOf(g, hidden)) try out.append(arena, g);
+    return out.toOwnedSlice(arena);
+}
 
-/// True when `path` is one of `grants` or lies below one.
-fn underAny(path: []const u8, grants: []const []const u8) bool {
-    for (grants) |g| if (paths.isUnder(path, g)) return true;
+/// True when `path` is one of `list` (trailing slashes ignored).
+pub fn isOneOf(path: []const u8, list: []const []const u8) bool {
+    for (list) |p| if (paths.isUnder(path, p) and paths.isUnder(p, path)) return true;
     return false;
 }
+
+/// True when `path` is one of `grants` or lies below one, counting only the
+/// grants that are not hidden themselves.
+fn underGrant(path: []const u8, grants: []const []const u8, hidden: []const []const u8) bool {
+    for (grants) |g| if (!isOneOf(g, hidden) and paths.isUnder(path, g)) return true;
+    return false;
+}
+
+pub const HiddenUnderGrants = enum { none, listable, readable };
 
 pub const Error = error{ InvalidPolicy, OutOfMemory };
 
@@ -332,6 +349,23 @@ test "malformed policies are rejected" {
     for (bad) |json| {
         try std.testing.expectError(error.InvalidPolicy, parseForTest(a, json));
     }
+}
+
+test "a path both granted and hidden is hidden" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const kept = try withoutHidden(arena_state.allocator(), &.{ "/work", "/data/", "/usr" }, &.{ "/data", "/work/.env" });
+    try std.testing.expectEqual(@as(usize, 2), kept.len);
+    try std.testing.expectEqualStrings("/work", kept[0]);
+    try std.testing.expectEqualStrings("/usr", kept[1]);
+    // The grant of the hidden path is not given, so Landlock closes it ...
+    const same: Policy = .{ .read_only = &.{"/usr"}, .read_write = &.{"/data"}, .hidden = &.{"/data/"} };
+    try std.testing.expectEqual(HiddenUnderGrants.none, same.hiddenUnderGrants());
+    // ... unless it lies inside another grant.
+    const inside: Policy = .{ .read_write = &.{ "/home/u", "/home/u/.data" }, .hidden = &.{"/home/u/.data"} };
+    try std.testing.expectEqual(HiddenUnderGrants.readable, inside.hiddenUnderGrants());
+    const listed: Policy = .{ .read_write = &.{"/data"}, .list_only = &.{"/"}, .hidden = &.{"/data"} };
+    try std.testing.expectEqual(HiddenUnderGrants.listable, listed.hiddenUnderGrants());
 }
 
 test "hidden paths under grants: readable, listable or closed" {

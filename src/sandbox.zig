@@ -84,7 +84,8 @@ pub const Plan = struct {
 /// - `hide`: chmod 0700 (best-effort — silent skip if we don't own it),
 ///           plus chown to caller when uid switching.
 /// - `rw`:   created if missing, mode 0700 (only on paths we created or
-///           when uid switching), chown to sandbox uid when switching.
+///           when uid switching), chown to sandbox uid when switching;
+///           a path that is also hidden is left as `hide` set it.
 ///           A world-writable path (`/dev/null`, `/tmp`) is not handed
 ///           over: the sandbox uid can already write it, and every other
 ///           uid shares it, so it keeps its owner and mode and gets the
@@ -116,6 +117,8 @@ pub fn applyPermissions(args: Args.Parsed, ids: Ids) Error!void {
     }
 
     for (args.rw) |path| {
+        // A path both granted and hidden stays hidden: no hand-over.
+        if (policy.isOneOf(path, args.hide)) continue;
         const created = try mkdirPCreated(path);
         // Reject symlinks at the top of an rw path: following one would
         // silently retarget the sandbox to the link target.
@@ -763,11 +766,16 @@ fn applyLandlockIfRequested(args: Args.Parsed, extra: *const ChildExtra) void {
 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
-    const ro_existing = existingRoPaths(arena_state.allocator(), args.ro) catch args.ro;
-    const list_existing = existingRoPaths(arena_state.allocator(), args.list) catch args.list;
+    const arena = arena_state.allocator();
+    // A path both granted and hidden stays hidden: its grant is not given.
+    const rw = policy.withoutHidden(arena, args.rw, args.hide) catch childOutOfMemory();
+    const ro = policy.withoutHidden(arena, args.ro, args.hide) catch childOutOfMemory();
+    const list = policy.withoutHidden(arena, args.list, args.hide) catch childOutOfMemory();
+    const ro_existing = existingRoPaths(arena, ro) catch ro;
+    const list_existing = existingRoPaths(arena, list) catch list;
 
     landlock.apply(.{
-        .rw = args.rw,
+        .rw = rw,
         .ro = ro_existing,
         .list = list_existing,
         .connect_ports = extra.connect_ports,
@@ -779,6 +787,11 @@ fn applyLandlockIfRequested(args: Args.Parsed, extra: *const ChildExtra) void {
         writeStderr(msg);
         c.exit(127);
     };
+}
+
+fn childOutOfMemory() noreturn {
+    writeStderr("agent-jail: out of memory\n");
+    c.exit(127);
 }
 
 /// Close every FD >= `first`. Prefers close_range(2) on Linux 5.9+, falls

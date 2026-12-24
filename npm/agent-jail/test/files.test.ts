@@ -4,7 +4,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { probe, spawn, type JailPolicy } from "../src/index.ts";
@@ -13,7 +13,8 @@ const linux = process.platform === "linux";
 const expectedFiles = process.env.AGENT_JAIL_EXPECT_FILES;
 const root = linux && process.getuid?.() === 0;
 const identity = root ? { uid: Number(process.env.AGENT_JAIL_TEST_UID ?? 1000), gid: Number(process.env.AGENT_JAIL_TEST_GID ?? 1000) } : undefined;
-const system = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/dev", dirname(process.execPath)];
+// Only what exists: the launcher warns on stderr about the others (/lib64 on arm64).
+const system = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/dev", dirname(process.execPath)].filter((p) => existsSync(p));
 
 let work: string;
 let readOnlyDir: string;
@@ -21,17 +22,17 @@ let outside: string;
 let hidden: string;
 let mechanism: string;
 
-function policy(): JailPolicy {
+function policy(extraReadWrite: string[] = []): JailPolicy {
   return {
-    files: { readOnly: [...system, readOnlyDir], readWrite: [work, "/dev/null"], listOnly: ["/"], hidden: [hidden] },
+    files: { readOnly: [...system, readOnlyDir], readWrite: [work, "/dev/null", ...extraReadWrite], listOnly: ["/"], hidden: [hidden] },
     network: { mode: "open" },
     identity,
     require: "best-effort",
   };
 }
 
-async function run(script: string, cwd = work, jailPolicy = policy()): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const j = await spawn("/bin/sh", ["-c", script], jailPolicy, { cwd, env: { ...process.env, HOME: work }, stdio: ["ignore", "pipe", "pipe"] });
+async function run(script: string, cwd = work, p = policy()): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const j = await spawn("/bin/sh", ["-c", script], p, { cwd, env: { ...process.env, HOME: work }, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   j.process.stdout?.on("data", (b) => (stdout += b));
@@ -50,6 +51,8 @@ beforeAll(async () => {
   hidden = join(work, "hidden");
   mkdirSync(hidden);
   writeFileSync(join(hidden, "secret"), "hidden secret\n");
+  mkdirSync(join(hidden, "granted"));
+  writeFileSync(join(hidden, "granted", "file"), "granted inside hidden\n");
   symlinkSync(join(outside, "secret"), join(work, "link"));
   if (root && identity) {
     execFileSync("chown", [`${identity.uid}:${identity.gid}`, work]);
@@ -75,7 +78,8 @@ describe.skipIf(!linux)("files", () => {
 
   test("paths outside the policy cannot be read", async () => {
     const r = await run(`cat ${outside}/secret 2>/dev/null; ls ${outside} 2>/dev/null`);
-    expect(r.stdout).toBe("");
+    // Under Landlock alone the list-only "/" of the policy lets every directory below it be listed, names only.
+    expect(r.stdout).toBe(mechanism === "landlock" && !root ? "secret\n" : "");
   });
 
   test("a symbolic link or .. out of an allowed tree is refused", async () => {
@@ -89,6 +93,12 @@ describe.skipIf(!linux)("files", () => {
     expect(r.stdout).toBe("");
   });
 
+  test("a path both granted and hidden stays hidden", async () => {
+    if (mechanism !== "mount-namespace" && !root) return;
+    const r = await run(`cat ${hidden}/secret 2>/dev/null; ls ${hidden} 2>/dev/null`, work, policy([hidden]));
+    expect(r.stdout).toBe("");
+  });
+
   test("hidden paths left open are reported in notEnforced", async () => {
     // Landlock only grants: without the mount namespace or the uid switch, a hidden path inside a grant stays open.
     const left = mechanism === "landlock" && !root;
@@ -98,6 +108,9 @@ describe.skipIf(!linux)("files", () => {
     expect(listed.filter((l) => l.startsWith("files: the entries of hidden paths inside a list-only path")).length).toBe(left ? 1 : 0);
     const closed = (await probe({ ...policy(), files: { readOnly: system, readWrite: [work], hidden: [outside] } })).notEnforced;
     expect(closed.filter((l) => l.includes("hidden paths"))).toEqual([]);
+    // The grant of a path that is also hidden is dropped, so it leaves nothing open.
+    const both = (await probe({ ...policy(), files: { readOnly: system, readWrite: [work, outside], hidden: [`${outside}/`] } })).notEnforced;
+    expect(both.filter((l) => l.includes("hidden paths"))).toEqual([]);
   });
 
   test("the mount namespace shows only the policy's paths", async () => {
@@ -110,19 +123,21 @@ describe.skipIf(!linux)("files", () => {
     for (const name of top) expect(allowed.has(name)).toBe(true);
   });
 
-  test("a path granted inside a hidden one is open, its siblings are not", async () => {
+  test("a grant inside a hidden path inside a grant is reachable under the mount namespace, the rest stays hidden", async () => {
     if (mechanism !== "mount-namespace") return;
-    const own = join(hidden, "deep", "own");
-    mkdirSync(own, { recursive: true });
-    writeFileSync(join(own, "file"), "own\n");
-    if (root && identity) execFileSync("chown", ["-R", `${identity.uid}:${identity.gid}`, own]);
-    const script = `cat ${own}/file; echo new > ${own}/new && cat ${own}/new; cat ${hidden}/secret 2>/dev/null; ls ${hidden}; touch ${hidden}/x 2>/dev/null && echo written`;
-    const files = { ...policy().files, readWrite: [work, own, "/dev/null"] };
-    // Under a new root, and in place when the policy grants "/".
-    for (const f of [files, { ...files, readOnly: ["/"], listOnly: [] }]) {
-      const r = await run(script, work, { ...policy(), files: f });
-      expect(r.stdout).toBe("own\nnew\ndeep\n");
-    }
+    const granted = join(hidden, "granted");
+    const r = await run(`cat ${granted}/file && echo y > ${granted}/new && cat ${granted}/new; cat ${hidden}/secret 2>/dev/null; ls ${hidden}`, work, policy([granted]));
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe("granted inside hidden\ny\ngranted\n");
+  });
+
+  test("under a grant of / a grant inside a hidden path is reachable, the rest stays hidden", async () => {
+    if (mechanism !== "mount-namespace") return;
+    const granted = join(hidden, "granted");
+    const p: JailPolicy = { ...policy(), files: { readOnly: ["/"], readWrite: [granted, "/dev/null"], hidden: [hidden] } };
+    const r = await run(`cat ${granted}/file && echo z > ${granted}/new2 && cat ${granted}/new2; cat ${hidden}/secret 2>/dev/null; ls ${hidden}`, work, p);
+    expect(r.stderr).toBe("");
+    expect(r.stdout).toBe("granted inside hidden\nz\ngranted\n");
   });
 
   test("a hidden path named through a symbolic link hides what the link leads to", async () => {

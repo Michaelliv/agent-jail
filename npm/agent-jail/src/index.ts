@@ -182,22 +182,23 @@ export const path: string = (() => {
   }
 })();
 
-/** True when `path` is one of `grants` or lies below one. */
-function underAny(path: string, grants: string[] | undefined): boolean {
-  const p = path.replace(/\/+$/, "");
-  return (grants ?? []).some((raw) => {
-    const g = raw.replace(/\/+$/, "");
-    return g === "" || p === g || p.startsWith(`${g}/`);
-  });
+/** True when `path` is one of `grants` or lies below one, counting only the grants that are not hidden themselves: the
+ *  launcher drops the others. */
+function underGrant(path: string, grants: string[] | undefined, hidden: string[]): boolean {
+  const trim = (s: string) => s.replace(/\/+$/, "");
+  const p = trim(path);
+  const dropped = new Set(hidden.map(trim));
+  return (grants ?? []).map(trim).some((g) => !dropped.has(g) && (p === g || p.startsWith(`${g}/`)));
 }
 
 /** What a mechanism that can only grant (Landlock) leaves open of the hidden paths (the launcher's
  *  `hiddenUnderGrants`): readable inside a read-only or read-write path, listable inside a list-only path. */
 function hiddenUnderGrants(f: JailPolicy["files"]): "none" | "listable" | "readable" {
   let result: "none" | "listable" | "readable" = "none";
-  for (const h of f.hidden ?? []) {
-    if (underAny(h, f.readOnly) || underAny(h, f.readWrite)) return "readable";
-    if (underAny(h, f.listOnly)) result = "listable";
+  const hidden = f.hidden ?? [];
+  for (const h of hidden) {
+    if (underGrant(h, f.readOnly, hidden) || underGrant(h, f.readWrite, hidden)) return "readable";
+    if (underGrant(h, f.listOnly, hidden)) result = "listable";
   }
   return result;
 }

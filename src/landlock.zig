@@ -17,7 +17,8 @@
 //!   carves out exactly the one access bit those runtimes need.
 //! - `--hide` is a no-op here; default-deny already covers any path not
 //!   listed in `--rw`/`--ro`/`--list`. Callers who want a path hidden
-//!   must simply not grant it.
+//!   must simply not grant it: the launcher drops the grants of paths that
+//!   are also hidden (policy.withoutHidden).
 //!
 //! The handled-access mask is trimmed to the kernel's supported ABI, so
 //! older kernels get reduced protection instead of an error.
