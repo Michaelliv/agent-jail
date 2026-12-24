@@ -27,6 +27,7 @@ const probe = @import("probe.zig");
 const seccomp = @import("seccomp.zig");
 const handler = @import("handler.zig");
 const policy = @import("policy.zig");
+const netns = @import("netns.zig");
 
 pub const Ids = struct {
     uid: u32,
@@ -203,6 +204,7 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     var extra: ChildExtra = .{};
     var ports_buf: [1]u16 = undefined;
     const use_handler = builtin.os.tag == .linux and report.network == .@"seccomp-handler";
+    const use_namespace = builtin.os.tag == .linux and report.network == .@"network-namespace";
     var ctl: [2]i32 = .{ -1, -1 };
     if (builtin.os.tag == .linux and args.network.limited()) {
         // Landlock as a second layer: TCP connect only to the endpoint's
@@ -226,6 +228,16 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
             // Orphans of the tree reparent to the handler, which stays their
             // ancestor (Yama's ptrace scope) and reaps them.
             _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
+        }
+        if (use_namespace) {
+            if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET | std.os.linux.SOCK.CLOEXEC, 0, &ctl)) != .SUCCESS)
+                return error.Unexpected;
+            extra.ctl = ctl[1];
+            extra.namespace = true;
+            extra.in_user_namespace = plan.pid_isolation;
+            extra.network = args.network;
+            extra.redirect = report.redirects;
+            if (args.uid != null) extra.identity = .{ .uid = ids.uid, .gid = ids.gid };
         }
     }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -282,6 +294,22 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
             var h = handler.Handler.init(gpa, listener, handler.Config.fromNetwork(args.network, args.refused_fd, probeAddfdSend()));
             defer h.deinit();
             const status: c_int = @bitCast(h.run(pid));
+            if (wifexited(status)) return @intCast(wexitstatus(status));
+            if (wifsignaled(status)) return 128 + @as(u8, @intCast(wtermsig(status) & 0x7f));
+            return 1;
+        }
+    }
+    if (use_namespace) {
+        _ = std.os.linux.close(ctl[1]);
+        var listeners: netns.Listeners = .{};
+        listeners.len = recvFds(ctl[0], &listeners.fds, @ptrCast(&listeners.roles));
+        _ = std.os.linux.close(ctl[0]);
+        if (listeners.len > 0) {
+            _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
+            const hc = handler.Config.fromNetwork(args.network, null, false);
+            var relay = netns.Relay.init(gpa, .{ .endpoint_tcp = hc.endpoint_tcp, .endpoint_unix = hc.endpoint_unix }, listeners);
+            defer relay.deinit();
+            const status: c_int = @bitCast(relay.run(pid));
             if (wifexited(status)) return @intCast(wexitstatus(status));
             if (wifsignaled(status)) return 128 + @as(u8, @intCast(wtermsig(status) & 0x7f));
             return 1;
@@ -393,17 +421,19 @@ fn runIntermediate(
 
 // ── Child setup ─────────────────────────────────────────────────────
 
-/// Child-side setup between fork and exec:
-/// 1. chdir (if --cwd) so it runs in the right directory.
-/// 2. setpgid(0, 0) — fresh process group for signal forwarding.
-/// 3. Close every FD >= 3 so nothing leaks from parent into the sandbox.
-/// 4. setgroups(0) — drop supplementary groups (root only; ignored otherwise).
-/// 5. setresgid → setresuid (in that order; once uid drops we can't set gid).
-/// Network setup the child applies between the file rules and the uid switch.
+/// Network setup the child applies before the file rules (namespaces) and
+/// between the file rules and the uid switch (seccomp).
 const ChildExtra = struct {
-    /// Socket on which the child sends its seccomp listener to the handler;
-    /// -1 when the seccomp layer is not used.
+    /// Socket on which the child sends its seccomp listener to the handler, or
+    /// its namespace listeners to the relay; -1 when neither layer is used.
     ctl: i32 = -1,
+    /// Enter a network namespace (netns.setupChild) and send its listeners.
+    namespace: bool = false,
+    /// The PID namespace layer already created user and mount namespaces.
+    in_user_namespace: bool = false,
+    network: policy.Network = .open,
+    identity: ?policy.Identity = null,
+    redirect: bool = false,
     /// Landlock TCP port rule (see landlock.Policy.connect_ports).
     connect_ports: ?[]const u16 = null,
     /// Landlock scopes (see landlock.SCOPE).
@@ -414,6 +444,13 @@ const ChildExtra = struct {
     use_vc: bool = false,
 };
 
+
+/// Child-side setup between fork and exec:
+/// 1. chdir (if --cwd) so it runs in the right directory.
+/// 2. setpgid(0, 0) — fresh process group for signal forwarding.
+/// 3. Close every FD >= 3 so nothing leaks from parent into the sandbox.
+/// 4. setgroups(0) — drop supplementary groups (root only; ignored otherwise).
+/// 5. setresgid → setresuid (in that order; once uid drops we can't set gid).
 fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const ChildExtra) void {
     if (cwdz) |p| {
         if (c.chdir(p) != 0) {
@@ -432,6 +469,30 @@ fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const C
         closeFdsFrom(4);
     } else {
         closeFdsFrom(3);
+    }
+
+    // The namespaces come before the file rules: Landlock forbids mounting.
+    if (builtin.os.tag == .linux and extra.namespace) {
+        const l = netns.setupChild(.{
+            .network = extra.network,
+            .identity = extra.identity,
+            .in_user_namespace = extra.in_user_namespace,
+            .redirect = extra.redirect,
+        }) catch |err| {
+            var buf: [128]u8 = undefined;
+            writeStderr(std.fmt.bufPrint(&buf, "agent-jail: network namespace setup failed ({s})\n", .{@errorName(err)}) catch "agent-jail: network namespace setup failed\n");
+            c.exit(127);
+        };
+        // An empty message still tells the relay that setup finished.
+        var roles: [netns.max_listeners]u8 = undefined;
+        for (l.roles[0..l.len], 0..) |r, i| roles[i] = @intFromEnum(r);
+        if (!sendFds(ctl, l.fds[0..l.len], roles[0..l.len])) {
+            writeStderr("agent-jail: cannot hand the namespace listeners to the relay\n");
+            c.exit(127);
+        }
+        for (l.fds[0..l.len]) |fd| _ = c.close(fd);
+        _ = c.close(ctl);
+        ctl = -1;
     }
 
     // Landlock must be applied before the uid switch: landlock_restrict_self
@@ -522,36 +583,57 @@ fn closeFdsFrom(first: c_int) void {
 
 /// Send descriptor `fd` over the Unix socket `sock` (SCM_RIGHTS).
 fn sendFd(sock: i32, fd: i32) bool {
+    const one = [_]i32{fd};
+    const tag = [_]u8{0};
+    return sendFds(sock, &one, &tag);
+}
+
+/// Send up to 8 descriptors with one tag byte each (SCM_RIGHTS); with no
+/// descriptors, one zero byte.
+fn sendFds(sock: i32, fds: []const i32, tags: []const u8) bool {
     if (builtin.os.tag != .linux) return false;
     const linux = std.os.linux;
-    var byte = [_]u8{0};
-    var iov = [_]std.posix.iovec_const{.{ .base = &byte, .len = 1 }};
-    var cbuf: [24]u8 align(8) = .{0} ** 24;
-    std.mem.writeInt(usize, cbuf[0..8], 20, .little); // cmsg_len = CMSG_LEN(4)
+    var zero = [_]u8{0};
+    const data: []const u8 = if (tags.len > 0) tags else &zero;
+    var iov = [_]std.posix.iovec_const{.{ .base = data.ptr, .len = data.len }};
+    var cbuf: [16 + 8 * 4]u8 align(8) = .{0} ** (16 + 8 * 4);
+    std.mem.writeInt(usize, cbuf[0..8], 16 + 4 * fds.len, .little); // cmsg_len = CMSG_LEN(4n)
     std.mem.writeInt(i32, cbuf[8..12], linux.SOL.SOCKET, .little);
     std.mem.writeInt(i32, cbuf[12..16], 1, .little); // SCM_RIGHTS
-    std.mem.writeInt(i32, cbuf[16..20], fd, .little);
-    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
+    for (fds, 0..) |fd, i| std.mem.writeInt(i32, cbuf[16 + 4 * i ..][0..4], fd, .little);
+    const clen = std.mem.alignForward(usize, 16 + 4 * fds.len, 8);
+    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = if (fds.len > 0) &cbuf else null, .controllen = if (fds.len > 0) @intCast(clen) else 0, .flags = 0 };
     return linux.errno(linux.sendmsg(sock, &msg, 0)) == .SUCCESS;
 }
 
 /// Receive one descriptor sent with `sendFd`; -1 when the peer closed first.
 fn recvFd(sock: i32) i32 {
-    if (builtin.os.tag != .linux) return -1;
+    var fds: [8]i32 = undefined;
+    var tags: [8]u8 = undefined;
+    if (recvFds(sock, &fds, &tags) < 1) return -1;
+    return fds[0];
+}
+
+/// Receive descriptors and tags sent with `sendFds`; returns how many
+/// descriptors arrived (0 when the peer closed first or sent none).
+fn recvFds(sock: i32, fds: []i32, tags: []u8) usize {
+    if (builtin.os.tag != .linux) return 0;
     const linux = std.os.linux;
-    var byte = [_]u8{0};
-    var iov = [_]std.posix.iovec{.{ .base = &byte, .len = 1 }};
-    var cbuf: [24]u8 align(8) = .{0} ** 24;
+    var iov = [_]std.posix.iovec{.{ .base = tags.ptr, .len = tags.len }};
+    var cbuf: [16 + 8 * 4]u8 align(8) = .{0} ** (16 + 8 * 4);
     var msg: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &cbuf, .controllen = cbuf.len, .flags = 0 };
     while (true) {
         const rc = linux.recvmsg(sock, &msg, linux.MSG.CMSG_CLOEXEC);
         if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) != .SUCCESS or rc == 0) return -1;
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return 0;
         break;
     }
-    if (msg.controllen < 20) return -1;
-    if (std.mem.readInt(i32, cbuf[12..16], .little) != 1) return -1;
-    return std.mem.readInt(i32, cbuf[16..20], .little);
+    if (msg.controllen < 20) return 0;
+    if (std.mem.readInt(i32, cbuf[12..16], .little) != 1) return 0;
+    const cmsg_len = std.mem.readInt(usize, cbuf[0..8], .little);
+    const n = @min((cmsg_len - 16) / 4, fds.len);
+    for (0..n) |i| fds[i] = std.mem.readInt(i32, cbuf[16 + 4 * i ..][0..4], .little);
+    return n;
 }
 
 /// The handler reads the sandboxed processes' memory through /proc, which
