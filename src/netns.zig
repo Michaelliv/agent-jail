@@ -25,6 +25,7 @@ const netaddr = @import("netaddr.zig");
 const dns = @import("dns.zig");
 const proxyv2 = @import("proxyv2.zig");
 const policy = @import("policy.zig");
+const handler = @import("handler.zig");
 
 pub const implemented = true;
 
@@ -575,8 +576,9 @@ pub const Relay = struct {
     /// Serve until the child `child` exits; returns its wait status.
     pub fn run(self: *Relay, child: i32) u32 {
         const max_fds = max_listeners + max_pairs * 4 + 256;
-        const pfds = self.gpa.alloc(linux.pollfd, max_fds) catch return waitBlocking(child);
+        const pfds = self.gpa.alloc(linux.pollfd, max_fds + 1) catch return waitBlocking(child);
         defer self.gpa.free(pfds);
+        const children = handler.watchChildren();
         while (true) {
             var status: u32 = 0;
             const w: isize = @bitCast(linux.waitpid(child, &status, linux.W.NOHANG));
@@ -600,8 +602,13 @@ pub const Relay = struct {
                 pfds[n] = .{ .fd = d.fd, .events = linux.POLL.IN, .revents = 0 };
                 n += 1;
             }
-            const rc = linux.poll(pfds.ptr, n, 200);
+            pfds[n] = .{ .fd = children, .events = linux.POLL.IN, .revents = 0 };
+            const rc = linux.poll(pfds.ptr, n + 1, 1000);
             if (linux.errno(rc) == .INTR) continue;
+            // Drained after poll: a child that exits after the waitpid above
+            // leaves a byte, so poll returns at once.
+            var drain: [64]u8 = undefined;
+            while (children >= 0 and @as(isize, @bitCast(linux.read(children, &drain, drain.len))) > 0) {}
 
             var i: usize = self.dns_tcp.items.len;
             while (i > 0) {

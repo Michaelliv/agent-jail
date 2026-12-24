@@ -132,11 +132,7 @@ pub const Handler = struct {
     /// Serve until the direct child `child` exits; reaps every other process
     /// that reparents here. Returns the child's wait status.
     pub fn run(self: *Handler, child: i32) u32 {
-        var pipe_fds: [2]i32 = undefined;
-        if (linux.errno(linux.pipe2(&pipe_fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) pipe_fds = .{ -1, -1 };
-        sigchld_pipe = pipe_fds[1];
-        var act: linux.Sigaction = .{ .handler = .{ .handler = onSigchld }, .mask = linux.sigemptyset(), .flags = linux.SA.RESTART | linux.SA.NOCLDSTOP };
-        _ = linux.sigaction(linux.SIG.CHLD, &act, null);
+        const pipe_fds = [2]i32{ watchChildren(), -1 };
 
         var pfds: [2 + max_dns_conns]linux.pollfd = undefined;
         var listener_open = true;
@@ -562,6 +558,17 @@ pub const Handler = struct {
 // ── free helpers ────────────────────────────────────────────────────
 
 var sigchld_pipe: i32 = -1;
+
+/// Install a SIGCHLD handler that writes a byte to a pipe; returns the
+/// pipe's non-blocking read end (-1 on failure), for poll loops.
+pub fn watchChildren() i32 {
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return -1;
+    sigchld_pipe = fds[1];
+    var act: linux.Sigaction = .{ .handler = .{ .handler = onSigchld }, .mask = linux.sigemptyset(), .flags = linux.SA.RESTART | linux.SA.NOCLDSTOP };
+    _ = linux.sigaction(linux.SIG.CHLD, &act, null);
+    return fds[0];
+}
 
 fn onSigchld(_: linux.SIG) callconv(.c) void {
     if (sigchld_pipe >= 0) {
