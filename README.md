@@ -1,11 +1,13 @@
 # agent-jail
 
-A portable filesystem sandbox for spawning untrusted subprocesses.
+A portable sandbox for spawning untrusted subprocesses: files everywhere,
+the process tree on Linux, and the network through a policy.
 
-One static binary, ~215 KB, no runtime dependencies. Picks the strongest
-backend available at runtime and fails loud when the requested guarantee
-can't be delivered — unless you pass `--best-effort`, in which case it
-warns and continues with what the host can do.
+One binary, no runtime dependencies: ~380 KB static on Linux (musl
+targets), ~250 KB on macOS. Picks the strongest backend available at
+runtime and fails loud when the requested guarantee can't be delivered —
+unless you pass `--best-effort`, in which case it warns and continues with
+what the host can do.
 
 ## The one-line invocation
 
@@ -23,7 +25,8 @@ agent-jail \
 
 agent-jail applies every layer the host supports and warns on stderr for
 every layer it can't. On Linux with Landlock: a kernel-enforced sandbox.
-On macOS: a kernel-enforced sandbox via the Sandbox kext (sandbox-exec).
+On macOS: the Sandbox kext (sandbox-exec) denies the `--hide` paths and
+allows everything else (see the layers below).
 On managed container platforms: a Landlock sandbox with no root required.
 
 ## The flags
@@ -33,19 +36,23 @@ Three verbs describe what the sandbox can do with a path:
 | Flag | Meaning |
 |---|---|
 | `--rw PATH` | Sandbox can read and write under `PATH`. Created if missing. Repeatable. |
-| `--ro PATH` | Sandbox can read (and execute) under `PATH`. Enforced by Landlock or the macOS Sandbox kext. Repeatable. |
-| `--hide PATH` | Sandbox can't touch `PATH`. Enforced by the macOS Sandbox kext (the more specific path wins: a hidden folder inside an `--rw` tree stays denied, an `--rw` folder inside a hidden tree is open), the uid switch (0700, owned by the caller), or Landlock (default-deny) when `PATH` lies outside every granted path: Landlock only grants, so inside an `--rw`/`--ro` tree it cannot deny. Repeatable. |
+| `--ro PATH` | Sandbox can read (and execute) under `PATH`, and not write. Enforced by Landlock; on macOS the profile allows everything by default, so a `--ro` path stays writable there. A missing path is an error unless `--best-effort`. Repeatable. |
+| `--hide PATH` | Sandbox can't touch `PATH`. Enforced by the macOS Sandbox kext (the more specific path wins: a hidden folder inside an `--rw` tree stays denied, an `--rw` folder inside a hidden tree is open), the uid switch (0700, owned by the caller), or Landlock (default-deny) when `PATH` lies outside every granted path: Landlock only grants, so inside an `--rw`/`--ro` tree it cannot deny. An existing `PATH` is set to mode 0700 on the host when agent-jail may change it. Repeatable. |
 
-Plus one shorthand and some operational knobs:
+Plus one shorthand, a directory-listing grant and some operational knobs:
 
 | Flag | Meaning |
 |---|---|
 | `--system-ro` | Expands to `--ro` on `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`, `/etc`, `/usr/sbin`. Paths that don't exist on this host are skipped. |
+| `--list PATH` | Sandbox can open `PATH` as a directory and list its entries, but read no file under it (Landlock `READ_DIR`). Typically `--list /`, for runtimes that open `/` at start (Bun, Node, Python). No-op on macOS. Repeatable. |
 | `--uid N` | Drop to uid `N` before exec. Needs root. Each `--rw` path is handed to `N` at mode 0700, except a world-writable one (`/dev/null`, `/tmp`): `N` can already write it and other users share it, so it keeps its owner and mode. |
 | `--gid N` | Drop to gid `N` (defaults to `--uid`). |
 | `--cwd PATH` | Working directory for the child. |
 | `--unix-socket PATH` | Restrict outbound Unix socket connections to the listed existing paths. Repeatable. Enforced on macOS; other hosts refuse in strict mode or warn under `--best-effort`. No flag means no socket restriction. With `--network endpoints`, a further socket the sandbox may connect to (below). |
 | `--best-effort` | Don't fail when a requested protection can't be delivered. Warn once on stderr and continue with whatever backend(s) do apply. Without this flag, missing capabilities are fatal. |
+| `--policy-fd N` | Read a policy as JSON from descriptor `N` (to end of file, at most 1 MiB) in place of the path, identity, socket, network and require flags and `--best-effort`; passing both exits with status 2. See "Policy, probe and the TypeScript API". |
+| `--refused-fd N` | Write one JSON line per refused connection to descriptor `N`, with `--policy-fd` or the network flags (seccomp handler only). |
+| `--probe` | Print what the host offers as JSON and exit; with `--policy-fd` or the network and require flags, also the mechanism per limit and what is not enforced. |
 | `-h, --help` | Show help. |
 | `-V, --version` | Show version. |
 
@@ -75,14 +82,15 @@ agent-jail --system-ro --rw /data/workspace --list / \
 ## The layers
 
 agent-jail composes up to four layers in one child, picked at runtime
-from host support and flags.
+from host support and flags. A policy (`--policy-fd`, below) adds the
+mount namespace file layer and the network layers.
 
 | Layer | When it's used | What it does |
 |---|---|---|
 | **uid switch** | `--uid N` and caller is root | `setgroups(0)` / `setresgid` / `setresuid` in the child before exec; POSIX permission check enforces the boundary. Works on any UNIX kernel. |
-| **Landlock** | `--rw` / `--ro` / `--system-ro` on Linux 5.13+ with the LSM enabled | Kernel-enforced path-beneath rules applied in the child before exec. Works **unprivileged** — no root, no caps, no `--privileged` container flag. The only mechanism that works on Render, Fly, and other managed platforms. |
-| **PID namespace** | Any sandboxing flags on Linux with unprivileged user namespaces enabled (default on most distros; not in a default Docker container, whose seccomp profile refuses them) | Double-fork through `unshare(CLONE_NEWUSER \| CLONE_NEWNS \| CLONE_NEWPID)`: agent-jail's init is PID 1 of a fresh PID namespace, mounts that namespace's `/proc`, and runs the command as PID 2. The command's `/proc` only shows its own subtree, and `kill(2)` can only reach processes it itself spawned — sibling agents and the host are invisible and unreachable. When the command exits, init exits with its status and the kernel ends every other process of the namespace (background jobs, daemons, orphans). The command keeps its uid inside. |
-| **Sandbox kext** | Any path verb on macOS | Renders an SBPL profile from `--rw`/`--ro`/`--hide` and exec's `sandbox-exec(1)`. The macOS kernel honors the rules the same way it does for Chromium and Docker. Works unprivileged. |
+| **Landlock** | `--rw` / `--ro` / `--system-ro` / `--list` on Linux 5.13+ with the LSM enabled | Kernel-enforced path-beneath rules applied in the child before exec. Works **unprivileged** — no root, no caps, no `--privileged` container flag. The only mechanism that works on Render, Fly, and other managed platforms. |
+| **PID namespace** | The uid switch or Landlock applies, on Linux with unprivileged user namespaces enabled (default on most distros; not in a default Docker container, whose seccomp profile refuses them) | Double-fork through `unshare(CLONE_NEWUSER \| CLONE_NEWNS \| CLONE_NEWPID)`: agent-jail's init is PID 1 of a fresh PID namespace, mounts that namespace's `/proc`, and runs the command as PID 2. The command's `/proc` only shows its own subtree, and `kill(2)` can only reach processes it itself spawned — sibling agents and the host are invisible and unreachable. When the command exits, init exits with its status and the kernel ends every other process of the namespace (background jobs, daemons, orphans). The command keeps its uid inside. |
+| **Sandbox kext** | Any path verb or `--unix-socket` on macOS | Renders an SBPL profile from `--rw`/`--ro`/`--hide` and exec's `sandbox-exec(1)`. The macOS kernel honors the rules the same way it does for Chromium and Docker. Works unprivileged. The profile starts from `(allow default)`: `--hide` paths are denied, `--rw` and `--ro` add nothing to the default (a `--ro` path stays writable, paths outside every grant stay reachable). |
 
 ### Processes the command leaves behind
 
@@ -93,21 +101,26 @@ agent-jail exits with the command's status:
   init exits after the command.
 - Without it (Linux), agent-jail is the tree's subreaper (orphans become its
   children) and kills every process left when the command exits; on macOS
-  it kills the command's process group.
+  it kills the command's process group, and processes that left the group
+  (`setsid`, `setpgid`) keep running.
 
 SIGTERM, SIGINT, SIGHUP and SIGQUIT sent to agent-jail are forwarded to
-the command's process group (through init with the PID namespace). A
-SIGKILL to agent-jail kills the command too (the parent-death signal); with
-the PID namespace every process of the tree ends with it, without it only
-the command does, and processes it started keep running.
+the command's process group (through init with the PID namespace). On
+Linux, a SIGKILL to agent-jail kills the command too (the parent-death
+signal); with the PID namespace every process of the tree ends with it,
+without it only the command does, and processes it started keep running.
+On macOS a SIGKILL to agent-jail leaves the command running.
 
 ### Strict vs. best-effort
 
-By default, agent-jail refuses to run when a requested guarantee (e.g.
-`--ro` without Landlock) can't be enforced. `--best-effort` prints a
-one-line stderr warning per missing layer and continues with what the
-host can deliver. Capture stderr in production — that's how you find
-out when a kernel update drops Landlock.
+By default, agent-jail refuses to run when a requested guarantee can't
+be enforced. In the flag form the checked guarantees are `--ro` /
+`--system-ro` (Landlock or the Sandbox kext) and `--unix-socket` (macOS);
+`--rw` and `--hide` on a Linux host without Landlock, and without
+`--uid`, run unrestricted and without a warning. A policy checks every limit (see
+`notEnforced` below). `--best-effort` prints a stderr warning per missing
+layer and continues with what the host can deliver. Capture stderr in
+production — that's how you find out when a kernel update drops Landlock.
 
 ### Unix socket connections
 
@@ -140,29 +153,48 @@ Bun and Node:
 import { spawn, probe, report } from "agent-jail";
 
 const policy = {
-  files: { readOnly: ["/usr", "/etc"], readWrite: [workspace], listOnly: ["/"] },
+  files: {
+    readOnly: ["/usr", "/bin", "/lib", "/lib64", "/etc", "/proc"],
+    readWrite: [workspace, "/dev/null"],
+    listOnly: ["/"],
+  },
   network: { mode: "open" },            // or "none", or "endpoints" (below)
-  identity: { uid: 1001, gid: 1001 },   // Linux, when started as root
+  identity: { uid: 1001, gid: 1001 },   // needs root; otherwise reported in notEnforced
   require: "all",                       // or "best-effort"
 };
-await probe(policy);   // { files: "landlock", network: "none", redirects: false, notEnforced: [] }
+await probe(policy);   // as root on a host with user namespaces:
+                       // { files: "mount-namespace", network: "none", redirects: false, notEnforced: [] }
 const jailed = await spawn("bash", ["-lc", "make test"], policy, { cwd: workspace, stdio: ["ignore", "pipe", "pipe"] });
 jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port} from pid ${r.pid}`));
 ```
 
+- The launcher reads the same shape as the TypeScript `JailPolicy`
+  (npm/agent-jail/src/index.ts). `files.readOnly`, `files.readWrite`,
+  `network` and `require` are required; an unknown key, a relative path or
+  a value of the wrong type exits with status 2 and names the key. A limit
+  no mechanism enforces exits with status 1 under `require: "all"`.
 - `spawn` starts `agent-jail --policy-fd 3 --refused-fd 4 -- COMMAND ...`:
   the policy goes on descriptor 3, refused connections come back as JSON
-  lines on descriptor 4, and the command keeps the caller's stdio.
+  lines on descriptor 4 (seccomp handler only), and the command keeps the
+  caller's stdio.
 - `probe(policy)` runs `agent-jail --probe --policy-fd 3` once per policy
   shape and returns which mechanism enforces each limit on this host;
-  `report()` returns the last result for a dashboard. With
-  `require: "all"`, a limit no mechanism enforces makes `spawn` reject
-  with a `JailError` carrying the report (the launcher refuses too).
+  `report()` returns the last result for a dashboard, `hostReport()` what
+  the host offers. With `require: "all"`, a limit no mechanism enforces
+  makes `spawn` reject with a `JailError` carrying the report (the
+  launcher refuses too).
+- As with the flags, `readWrite` paths are created when missing (mode
+  0700), existing `hidden` paths are set to mode 0700 on the host where
+  the caller may change them, and a `readOnly` path that does not exist
+  stops the launch unless `require` is `"best-effort"`.
 - With `network: { mode: "endpoints", endpoint, redirect, dns }`, the
-  processes reach only `endpoint` (a loopback port or a Unix socket);
-  other TCP connections arrive there with a PROXY protocol v2 header that
+  processes reach only `endpoint` (a loopback port or a Unix socket), the
+  Unix sockets listed in `unixSockets`, and with `allowLoopbackListen`
+  their own loopback listeners. With `redirect: true` (Linux), other TCP
+  connections arrive at the endpoint with a PROXY protocol v2 header that
   carries the original destination and, for names agent-jail answered
-  with a synthetic address (198.18.0.0/15), the name.
+  with a synthetic address (198.18.0.0/15, `dns: "synthetic"`), the name;
+  otherwise they are refused.
 - On Linux with unprivileged user namespaces, a policy's file rules are
   enforced by a **mount namespace** (`files: "mount-namespace"`), with
   Landlock inside it where present: the child gets a new root (a
@@ -170,11 +202,16 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   read-only mounts, list-only paths as empty directories that list only
   the granted entries below them, and hidden paths inside a granted tree
   covered by an empty read-only directory or file. Every other path does
-  not exist for the sandbox. A working directory outside the policy is
-  replaced by `/` with a warning on stderr. Without Landlock,
-  `/proc/PID/root` of the uid's processes outside the sandbox stays
-  reachable (reported in `notEnforced`). The flag form uses it only with
-  the network or require flags.
+  not exist for the sandbox, so the policy names what the command needs:
+  the dynamic loader's directories (`/lib`, `/lib64`, also where they are
+  links into `/usr`), `/proc`, `/dev/null`; without the loader's
+  directories the launch fails with `agent-jail: exec failed`. A policy
+  that grants `/` itself keeps the host's root and only covers the hidden
+  paths. A working directory outside the policy is replaced by `/` with a
+  warning on stderr. Without Landlock, `/proc/PID/root` of the uid's
+  processes outside the sandbox stays reachable (reported in
+  `notEnforced`). The flag form uses it only with the network or require
+  flags.
 - Where Landlock alone enforces the file rules (`files: "landlock"`, no
   user namespaces and no uid switch), hidden paths inside a read-only or
   read-write path stay readable, and the entries of hidden paths inside a
@@ -184,8 +221,11 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
 - `spawn(..., { detached: true })` makes the launcher lead its own process
   group, as for any detached child: `process.kill(-pid, "SIGTERM")` reaches
   the command through the launcher, and a later `SIGKILL` to the group
-  does not leave the command running (see "Processes the command leaves
-  behind").
+  does not leave the command running on Linux (see "Processes the command
+  leaves behind").
+- On macOS the Seatbelt profile allows everything by default: `hidden`
+  paths are denied, while `readOnly` and `readWrite` grant nothing beyond
+  the default (a `readOnly` path stays writable).
 - `agent-jail/testing` exports `startReferenceEndpoint`, a listener that
   records each connection with its header and can forward it to the
   original destination, for tests and local development.
@@ -197,13 +237,18 @@ package of the same version, or the repository's `zig-out/bin/agent-jail`.
 
 | Host | Mechanism | Redirect and names |
 |---|---|---|
-| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen` and addressed datagrams go to the launcher's parent process, which reads the address once, connects itself and installs its socket over the caller's descriptor. Landlock adds the endpoint port rule and the signal and abstract-socket scopes. | yes; the header also carries the process id (TLV `0xE0`); glibc gets `RES_OPTIONS=use-vc` |
-| Linux with unprivileged user namespaces, where the handler is missing | **network namespace**: only loopback inside, an nftables redirect of other TCP to a relay that runs outside and joins the sockets with `splice`, a resolver on 127.0.0.1:53 and its own `resolv.conf` | yes; Unix socket connections are not limited (reported in `notEnforced`) |
-| macOS | **Seatbelt**: refuses every network operation except the endpoint, the listed Unix sockets and loopback listening when asked; refuses the name-lookup service, allows `trustd` | no: other destinations and names are refused |
+| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen`, IPv4/IPv6 datagram sockets and addressed datagrams go to the launcher, which stays outside the sandbox, reads the address once, connects itself and installs its socket over the caller's descriptor. Landlock adds the endpoint port rule (ABI 4+) and the signal and abstract-socket scopes (ABI 6+). | yes; the header also carries the process id (TLV `0xE0`); with `dns: "synthetic"` glibc gets `RES_OPTIONS=use-vc` |
+| Linux with unprivileged user namespaces, where the handler is missing | **network namespace**: only loopback inside, an nftables redirect of other TCP to a relay that runs outside and joins the sockets with `splice`, with `dns: "synthetic"` a resolver on 127.0.0.1:53, and its own `resolv.conf` | yes where the kernel takes the nftables redirect (`namespaceRedirect` in the probe), else other destinations and names are refused (synthetic names reported in `notEnforced`); Unix socket connections are not limited (reported in `notEnforced`); loopback listeners are the namespace's own |
+| macOS | **Seatbelt**: refuses every network operation except the endpoint and the listed Unix sockets; with `allowLoopbackListen`, listening on and connecting to every loopback port (reported in `notEnforced`); refuses the name-lookup service, allows `trustd` | no: other destinations and names are refused |
 
-Refused attempts (seccomp handler) reach `onRefused` as
-`{protocol, address, port, pid, at}`. If the handler or relay dies,
-the next connection fails; it never connects directly. Known limits of
+`AGENT_JAIL_NETWORK_MECHANISM=seccomp-handler` or `network-namespace`
+forces one Linux mechanism (for tests).
+
+Refused attempts (seccomp handler only) reach `onRefused` as
+`{protocol, address, port, pid, at}`: `protocol` is `tcp`, `udp` or
+`unix`, `port` is absent for Unix sockets, `pid` is the process id as the
+host sees it. If the handler or relay dies, the next connection fails; it
+never connects directly. Known limits of
 the seccomp handler: datagrams to pathname Unix sockets through
 `sendmsg` are not checked; a redirected socket reports the endpoint as its
 peer (`getpeername`) and loses socket options set before `connect`. A
@@ -212,8 +257,9 @@ launcher on a host without the PID namespace) can no longer connect.
 
 ## What it doesn't do
 
-agent-jail covers filesystem isolation (everywhere) and process-tree
-isolation (Linux). It explicitly does NOT:
+agent-jail covers filesystem isolation (everywhere), process-tree
+isolation (Linux) and, through a policy, network limits. It explicitly
+does NOT:
 
 - Filter the network by destination: a limited network (`--policy-fd` or
   the network flags, above) reaches only one endpoint the caller owns,
@@ -239,7 +285,9 @@ Every sandboxing tool depends on a specific kernel mechanism:
 
 agent-jail treats these as a dispatch table: the caller states the
 guarantee they want; agent-jail picks what the host can deliver, errors
-clearly, or warns under `--best-effort`. On macOS it does drive
+clearly, or warns under `--best-effort`. It uses user, mount, PID and
+network namespaces where the host allows them, and Landlock, seccomp and
+the uid switch where it does not. On macOS it does drive
 sandbox-exec under the hood — but you write `--rw`/`--ro`/`--hide` and
 never touch SBPL.
 
@@ -259,7 +307,9 @@ zig build -Dtarget=x86_64-macos       -Doptimize=ReleaseSmall
 zig build -Dtarget=aarch64-macos      -Doptimize=ReleaseSmall
 ```
 
-Requires Zig 0.16+. Single static binary ~215 KB stripped, no runtime deps.
+Requires Zig 0.16+. The binary links libc: the `-linux-musl` targets give
+a static binary (~380 KB, as the release builds), a native build on a glibc
+host links glibc dynamically; macOS builds are ~250 KB. No other runtime deps.
 
 ## Tests
 
@@ -267,11 +317,13 @@ Requires Zig 0.16+. Single static binary ~215 KB stripped, no runtime deps.
 zig build test                              # unit (Zig)
 python3 tests/unix-socket.py                 # real connections + fallback contract
 ./tests/integration.sh                      # 13 end-to-end
-./tests/security.sh                         # 27 probes (4 root-only)
+./tests/probe.sh                            # 12 syscall-level probes through zig-out/bin/probe (2 root-only)
+./tests/security.sh                         # 29 probes (6 root-only)
 ./tests/harder.sh                           # 18 adversarial (4 root-only)
-./tests/landlock.sh                         # 11 Landlock-backend probes
+./tests/landlock.sh                         # 11 Landlock-backend probes (1 root-only)
 ./tests/pidns.sh                            # 7 PID-namespace probes: PID 2 under init, /proc,
-                                            #   kill, leftovers, SIGTERM and SIGKILL (Linux only)
+                                            #   kill, leftovers, SIGTERM, SIGKILL and the
+                                            #   128 + signal status (Linux only)
 ./tests/darwin.sh                           # 10 Sandbox-kext probes (macOS only)
 ./tests/edge.sh                             # 17 edge cases: SBPL injection,
                                             #   dotdot paths, stdin/stdout
@@ -281,18 +333,27 @@ python3 tests/unix-socket.py                 # real connections + fallback contr
 # Policy API: files, network, processes, capabilities (npm and bun install
 # from a local registry, git over HTTP, HTTPS and SSH, curl, node, python3)
 # in the four Linux setups back to back (direct, docker run with no flags,
-# docker run without Landlock, network namespace). The ssh session test
-# needs the test SSH server, built from tests/sshd with Go's module cache;
-# the consumer typecheck (setup 1) needs AGENT_JAIL_TSC and AGENT_JAIL_TYPES.
+# docker run without Landlock, network namespace). ZIG and BUN name the
+# tools; setups 2 and 3 need Docker and build tests/docker/Dockerfile unless
+# AGENT_JAIL_TEST_IMAGE names an image; SETUPS="1 4" picks setups. The
+# git-over-SSH test needs the test SSH server, built from tests/sshd with
+# Go's module cache; the consumer typecheck (setup 1) needs AGENT_JAIL_TSC
+# and AGENT_JAIL_TYPES.
 ./tests/run-linux-setups.sh
 
 # Root-only probes (prove the sandbox actually isolates):
 sudo ./tests/security.sh
 sudo ./tests/harder.sh
 sudo ./tests/landlock.sh
+sudo ./tests/probe.sh
 ```
 
-CI runs all suites on macOS and Linux on every push.
+CI runs on pushes to `main` and on pull requests: the Zig unit tests,
+`unix-socket.py`, `integration.sh`, `probe.sh`, `security.sh`, `harder.sh`,
+`edge.sh` and the TypeScript API and reference endpoint tests on macOS and
+Linux; `landlock.sh` and `pidns.sh` on Linux, `darwin.sh` on macOS;
+`security.sh`, `harder.sh` and `probe.sh` as root on Linux; the four Linux
+setups in a separate Linux job; and the cross-compile of the four targets.
 
 ## License
 
