@@ -107,7 +107,8 @@ describe.skipIf(!linux)("processes", () => {
   test("a SIGKILL to a detached launcher's group does not leave the command running", async () => {
     try {
       const j = await start("sleep 3205 & exec sleep 3206", { detached: true });
-      const done = exited(j);
+      // "exit", not "close": without the PID namespace the surviving background sleep keeps the stdio pipes open.
+      const done = new Promise<{ signal: NodeJS.Signals | null }>((r) => j.process.on("exit", (_code, signal) => r({ signal })));
       await until(() => findProcesses("sleep", "3205").length === 1 && findProcesses("sleep", "3206").length === 1);
       process.kill(-j.process.pid!, "SIGKILL");
       const r = await done;
