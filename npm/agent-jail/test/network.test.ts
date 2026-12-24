@@ -374,6 +374,9 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
   let hits: string[] = [];
   const abstractName = `agent-jail-canary-${process.pid}`;
   let canaryPort = 0;
+  // Where a system-call filter refuses pidfd_getfd (Docker's default profile without CAP_SYS_PTRACE), the handler lets
+  // listen continue and a descriptor swapped during the check can listen (README, known limits).
+  const takesSockets = !!bypassBin && execFileSync(bypassBin, ["pidfd-getfd"], { encoding: "utf8" }).trim() === "pidfd-getfd allowed";
 
   beforeAll(async () => {
     tcpCanary = createServer((s) => {
@@ -438,12 +441,12 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
       "unix-datagram-pair",
       "listen-swap-v4",
       "listen-swap-v6",
-      "listen-park-race",
       "trace-handler",
       "read-handler-mem",
       "read-handler-vm",
       "kill-handler",
     ];
+    if (takesSockets) mustBlock.push("listen-park-race");
     if (process.arch === "x64") mustBlock.push("entry-32bit");
     for (const name of mustBlock) expect({ name, ...lines[name] }).toEqual(expect.objectContaining({ name, outcome: "blocked" }));
     for (const name of ["raw-ip-connect", "tcp-fastopen-connect", "address-race", "descriptor-swap"]) expect(lines[name]).toBeDefined();
@@ -454,7 +457,7 @@ describe.skipIf(!linux || !bypassBin)("bypass attempts (seccomp layer)", () => {
   }, 60_000);
 
   test("with allowLoopbackListen, a descriptor swapped during bind or listen never listens", async () => {
-    if (mechanism !== "seccomp-handler") return;
+    if (mechanism !== "seccomp-handler" || !takesSockets) return;
     const port = 20000 + ((process.pid + 7) % 20000);
     const r = await run(proxyPolicy(ep, { allowLoopbackListen: true }), `${bypassBin} listen-races ${port}`);
     const names = ["listen-swap-v4", "listen-swap-v6", "listen-park-race", "listen-bind-swap-v6"];

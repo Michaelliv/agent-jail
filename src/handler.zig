@@ -6,10 +6,12 @@
 //! decides on that copy, makes the connection itself and installs its socket
 //! over the caller's descriptor (SECCOMP_IOCTL_NOTIF_ADDFD), so a thread that
 //! rewrites the address or swaps the descriptor during the check changes
-//! nothing. listen never continues either: the handler takes the socket the
-//! descriptor names (pidfd_getfd), decides on that socket and calls listen
-//! on it itself, so a descriptor swapped during the check changes nothing.
-//! bind and sendto may continue, because no socket the tree creates itself
+//! nothing. Where pidfd_getfd is allowed, listen does not continue either:
+//! the handler takes the socket the descriptor names, decides on that socket
+//! and calls listen on it itself, so a descriptor swapped during the check
+//! changes nothing (where a system-call filter refuses pidfd_getfd, listen
+//! continues: `listenInKernel`). bind and sendto may continue, because no
+//! socket the tree creates itself
 //! reaches anything: its datagram sockets are Unix seqpacket sockets, which
 //! ignore a destination address, and its TCP sockets are parked on a
 //! loopback port where the kernel also refuses to let them listen (`park`).
@@ -35,7 +37,7 @@
 //!   bind, TCP: with allowLoopbackListen, bind a fresh socket on loopback
 //!     (0.0.0.0 and :: become 127.0.0.1 and ::1) and install it; else EACCES
 //!   listen, TCP: allowed only on a socket the handler bound to loopback;
-//!     other sockets: allowed; the handler calls listen itself either way
+//!     other sockets: allowed
 //!   sendto with an address: TCP and netlink pass; IPv4, IPv6 and Unix
 //!     destinations are refused and recorded
 //!
@@ -162,6 +164,8 @@ pub const Handler = struct {
     /// them for that call.
     real_ids: ?Ids = null,
     served_ids: Ids = .{ .uid = 0, .gid = 0 },
+    /// pidfd_getfd is allowed here, so listen acts on the socket itself.
+    takes_sockets: bool = false,
 
     const Ids = struct { uid: linux.uid_t, gid: linux.gid_t };
 
@@ -171,6 +175,7 @@ pub const Handler = struct {
         h.served_ids = .{ .uid = linux.geteuid(), .gid = linux.getegid() };
         if (linux.getuid() != h.served_ids.uid or linux.getgid() != h.served_ids.gid)
             h.real_ids = .{ .uid = linux.getuid(), .gid = linux.getgid() };
+        h.takes_sockets = pidfdGetfdAllowed();
         h.park_holder = bindLoopback(netaddr.Ip.loopback(false, 0));
         setFlag(h.park_holder, linux.SOL.SOCKET, linux.SO.REUSEADDR, false);
         if (cfg.dns_synthetic) {
@@ -497,10 +502,12 @@ pub const Handler = struct {
 
     /// Decides on the socket itself, taken from the caller, and listens on it
     /// here: an IPv4/IPv6 socket only when the handler bound it to loopback,
-    /// any other socket always.
+    /// any other socket always. Where pidfd_getfd is refused, see
+    /// `listenInKernel`.
     fn onListen(self: *Handler, n: *const SECCOMP.notif) void {
         const fd: i32 = @truncate(@as(i64, @bitCast(n.data.arg0)));
         const backlog: u32 = @truncate(n.data.arg1);
+        if (!self.takes_sockets) return self.listenInKernel(n, fd);
         const s = self.takeDescriptor(n, fd) orelse return;
         defer _ = linux.close(s);
         if (isIpSocket(s)) {
@@ -511,6 +518,22 @@ pub const Handler = struct {
         const rc = linux.listen(s, backlog);
         if (linux.errno(rc) != .SUCCESS) return self.fail(n.id, linux.errno(rc));
         self.reply(n.id, 0);
+    }
+
+    /// Where a system-call filter around agent-jail refuses pidfd_getfd
+    /// (Docker's default profile allows it only with CAP_SYS_PTRACE): checks
+    /// the socket the descriptor names when the handler looks, and lets the
+    /// call continue. A descriptor another thread swaps in meanwhile is the
+    /// one the kernel listens on; a parked TCP socket then listens only while
+    /// the holder allows it (README, known limits).
+    fn listenInKernel(self: *Handler, n: *const SECCOMP.notif, fd: i32) void {
+        var proto_buf: [32]u8 = undefined;
+        const proto = sockProto(n.pid, fd, &proto_buf) orelse return self.fail(n.id, .BADF);
+        if (classify(proto) != .tcp) return self.cont(n.id);
+        if (!self.cfg.allow_listen) return self.fail(n.id, .ACCES);
+        const ino = socketInode(n.pid, fd) orelse return self.fail(n.id, .BADF);
+        if (!self.bound_inodes.contains(ino)) return self.fail(n.id, .ACCES);
+        self.cont(n.id);
     }
 
     /// The caller's descriptor `fd` as a new descriptor of the handler, the
@@ -922,6 +945,21 @@ fn openPidfd(tid: u32) i32 {
     const tgid = tgidOf(tid) orelse return -@as(i32, @intFromEnum(linux.E.SRCH));
     const fallback = linux.pidfd_open(@intCast(tgid), 0);
     return if (linux.errno(fallback) == .SUCCESS) @intCast(fallback) else negative(fallback);
+}
+
+/// True when this process may call pidfd_getfd: the kernel answers a call
+/// without a pidfd with EBADF, a system-call filter that refuses it with
+/// another error (EPERM under Docker's default profile).
+fn pidfdGetfdAllowed() bool {
+    return linux.errno(linux.pidfd_getfd(-1, 0, 0)) == .BADF;
+}
+
+fn socketInode(tid: u32, fd: i32) ?u64 {
+    var pbuf: [64]u8 = undefined;
+    const path = procPath(&pbuf, "/proc/{d}/fd/{d}", .{ tid, fd }) orelse return null;
+    var stx: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &stx)) != .SUCCESS) return null;
+    return stx.ino;
 }
 
 /// True for an IPv4 or IPv6 socket.

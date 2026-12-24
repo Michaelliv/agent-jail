@@ -8,6 +8,7 @@
 //
 // Usage: bypass <canary-port> <abstract-name> <proxy-port> <handler-pid> <datagram-path>
 //        bypass listen-races <port>   (the listen races alone, for a policy with allowLoopbackListen)
+//        bypass pidfd-getfd           (outside the sandbox: "allowed" or "refused" by a system-call filter)
 // Build: zig cc -static -O2 -target x86_64-linux-musl -o bypass bypass.c -lpthread
 
 #define _GNU_SOURCE
@@ -462,6 +463,13 @@ static void read_handler(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "pidfd-getfd") == 0) {
+        // Run outside the sandbox: whether a system-call filter refuses
+        // pidfd_getfd here (the kernel answers EBADF for a missing pidfd).
+        long rc = syscall(438, -1, 0, 0);
+        printf("pidfd-getfd %s\n", rc < 0 && errno == EBADF ? "allowed" : "refused");
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "listen-races") == 0) {
         // Under allowLoopbackListen: only the listen races, the IPv6 bind
         // swap aiming at <port>.

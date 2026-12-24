@@ -242,7 +242,7 @@ package of the same version, or the repository's `zig-out/bin/agent-jail`.
 
 | Host | Mechanism | Redirect and names |
 |---|---|---|
-| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen`, TCP and datagram sockets and addressed datagrams go to the launcher, which stays outside the sandbox, reads the address once, connects itself and installs its socket over the caller's descriptor. For `listen` it takes the caller's socket itself (`pidfd_getfd`), checks that socket and listens on it, so swapping descriptors between threads gains nothing. The sockets a process creates itself reach nothing: TCP sockets are parked on a loopback port where they cannot listen, datagram sockets are Unix seqpacket sockets that ignore addresses. Landlock adds the proxy port rule (ABI 4+) and the signal and abstract-socket scopes (ABI 6+). | yes; the header also carries the process id (TLV `0xE0`); with `dns: "synthetic"` glibc gets `RES_OPTIONS=use-vc` |
+| Linux with seccomp user notification and descriptor injection (5.9+), the default Docker container included | **seccomp handler**: a static filter refuses raw and packet sockets, io_uring, foreign architectures and TCP Fast Open; `connect`, `bind`, `listen`, TCP and datagram sockets and addressed datagrams go to the launcher, which stays outside the sandbox, reads the address once, connects itself and installs its socket over the caller's descriptor. For `listen` it takes the caller's socket itself (`pidfd_getfd`), checks that socket and listens on it, so swapping descriptors between threads gains nothing (see the known limits where `pidfd_getfd` is refused). The sockets a process creates itself reach nothing: TCP sockets are parked on a loopback port where they cannot listen, datagram sockets are Unix seqpacket sockets that ignore addresses. Landlock adds the proxy port rule (ABI 4+) and the signal and abstract-socket scopes (ABI 6+). | yes; the header also carries the process id (TLV `0xE0`); with `dns: "synthetic"` glibc gets `RES_OPTIONS=use-vc` |
 | Linux with unprivileged user namespaces, where the handler is missing | **network namespace**: only loopback inside, an nftables redirect of other TCP to a relay that runs outside and joins the sockets with `splice`, with `dns: "synthetic"` a resolver on 127.0.0.1:53, and its own `resolv.conf` | yes where the kernel takes the nftables redirect (`namespaceRedirect` in the probe), else other destinations and names are refused (synthetic names reported in `notEnforced`); Unix socket connections are not limited (reported in `notEnforced`); loopback listeners are the namespace's own |
 | macOS | **Seatbelt**: refuses every network operation except the proxy and the listed Unix sockets; with `allowLoopbackListen`, listening on and connecting to every loopback port (reported in `notEnforced`); refuses the name-lookup service, allows `trustd` | no: other destinations and names are refused |
 
@@ -261,7 +261,14 @@ launch, and a path that becomes a symbolic link afterwards is refused; a
 redirected socket reports the proxy as its
 peer (`getpeername`) and loses socket options set before `connect`; a
 loopback address and port the command listened on stay reachable for it
-after it closes them, also when a service of the host takes them. A
+after it closes them, also when a service of the host takes them. Where
+a system-call filter around agent-jail refuses `pidfd_getfd` (Docker's
+default profile allows it only with `--cap-add SYS_PTRACE`), the handler
+checks the descriptor and lets `listen` continue: a program that swaps
+descriptors between threads during `listen` may get a TCP socket to listen
+on a loopback port, and with `allowLoopbackListen` during `bind` and
+`listen` an IPv6 socket to listen on every interface where Landlock has no
+TCP rules (kernels before 6.7, or Landlock refused). A
 process that outlives the launcher (only possible after a SIGKILL to the
 launcher on a host without the PID namespace) can no longer connect.
 
