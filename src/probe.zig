@@ -450,6 +450,13 @@ test "Landlock without a uid switch reports hidden paths inside a grant" {
     try std.testing.expect(std.mem.startsWith(u8, listed.notEnforced()[0], "files: the entries of hidden paths inside a list-only path stay listable"));
     const outside = decide(h, .{ .read_only = &.{"/usr"}, .hidden = &.{"/data"} }, .auto);
     try std.testing.expectEqual(@as(usize, 0), outside.notEnforced().len);
+    // A grant of the hidden path itself is not given to Landlock: closed,
+    // unless another grant holds the path.
+    const same = decide(h, .{ .read_only = &.{"/usr"}, .read_write = &.{"/data"}, .hidden = &.{"/data"} }, .auto);
+    try std.testing.expectEqual(@as(usize, 0), same.notEnforced().len);
+    const same_inside = decide(h, .{ .read_write = &.{ "/home/u", "/home/u/.data" }, .hidden = &.{"/home/u/.data"} }, .auto);
+    try std.testing.expectEqual(@as(usize, 1), same_inside.notEnforced().len);
+    try std.testing.expect(std.mem.startsWith(u8, same_inside.notEnforced()[0], "files: hidden paths inside a granted path stay readable"));
     // The uid switch and the mount namespace hide them.
     h.root = true;
     const switched = decide(h, .{ .read_write = &.{"/home/u"}, .hidden = &.{"/home/u/.data"}, .identity = .{ .uid = 1001, .gid = 1001 } }, .auto);

@@ -20,6 +20,9 @@
 //!   5. the new root is made read-only and pivot_root makes it `/`; the old
 //!      root is detached, and the working directory is entered again inside
 //!      the new root.
+//! A policy that grants `/` keeps the current root and only covers the
+//! hidden paths as in step 4, the grants inside them cloned first and
+//! mounted on the covers. A path both granted and hidden is covered.
 //! Landlock, applied after this, then sees the same paths.
 
 const std = @import("std");
@@ -130,6 +133,16 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
         try entries.append(arena, .{ .path = path, .kind = grp.kind });
     };
 
+    // Shorter paths first: a path's ancestors are mounted before it. On a tie
+    // read-write comes after read-only, so it ends up on top, and a hidden
+    // path comes last, so it covers a grant of the same path.
+    std.mem.sort(Entry, entries.items, {}, struct {
+        fn lt(_: void, a: Entry, b: Entry) bool {
+            if (a.path.len != b.path.len) return a.path.len < b.path.len;
+            return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        }
+    }.lt);
+
     // A grant of the whole root leaves nothing to hide but the hidden paths.
     for (entries.items) |e| {
         if ((e.kind == .read_only or e.kind == .read_write) and e.path.len == 1) return hideInPlace(arena, entries.items);
@@ -142,36 +155,9 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
         break :blk std.mem.sliceTo(&old_cwd_buf, 0);
     } else null;
 
-    // Shorter paths first: a path's ancestors are mounted before it. On a tie
-    // read-write comes after read-only, so it ends up on top.
-    std.mem.sort(Entry, entries.items, {}, struct {
-        fn lt(_: void, a: Entry, b: Entry) bool {
-            if (a.path.len != b.path.len) return a.path.len < b.path.len;
-            return @intFromEnum(a.kind) < @intFromEnum(b.kind);
-        }
-    }.lt);
-
     // 1. Clone the granted trees from the current root.
-    for (entries.items) |*e| {
-        if (e.kind != .read_only and e.kind != .read_write and e.kind != .socket) continue;
-        const z = try arena.dupeZ(u8, e.path);
-        const ty = fileType(linux.AT.FDCWD, z, true) orelse continue;
-        if (ty == linux.S.IFLNK) {
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const n = linux.readlink(z, &buf, buf.len);
-            if (!ok(n)) continue;
-            e.link = try arena.dupe(u8, buf[0..n]);
-            continue;
-        }
-        e.is_dir = ty == linux.S.IFDIR;
-        const rc = linux.syscall3(.open_tree, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(z.ptr), OPEN_TREE_CLONE | AT_RECURSIVE | o_cloexec);
-        if (!ok(rc)) return error.Clone;
-        e.clone = @intCast(rc);
-        if (e.kind == .read_only) try setAttr(e.clone, MOUNT_ATTR_RDONLY, true);
-    }
-    defer for (entries.items) |e| if (e.clone >= 0) {
-        _ = linux.close(e.clone);
-    };
+    for (entries.items) |*e| try cloneGrant(arena, e);
+    defer closeClones(entries.items);
 
     // 2. The new root: a tmpfs attached over the current root.
     const root = try newTmpfs("0755");
@@ -254,28 +240,82 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
     }
 }
 
-/// Mount an empty read-only directory or file over each hidden path, in the
-/// current root.
-fn hideInPlace(arena: std.mem.Allocator, entries: []const Entry) Error!void {
+/// Keep the current root (a grant of `/`) and cover each hidden path in it:
+/// a directory with coverHiddenDirectory, a file with an empty read-only
+/// file. The grants inside hidden paths are cloned before any cover is
+/// mounted and then mounted on the covers. `entries` is sorted as in apply.
+fn hideInPlace(arena: std.mem.Allocator, entries: []Entry) Error!void {
+    for (entries) |*e| {
+        if (insideHidden(entries, e.path)) try cloneGrant(arena, e);
+    }
+    defer closeClones(entries);
     var empties: i32 = -1;
     defer if (empties >= 0) {
         _ = linux.close(empties);
     };
     for (entries) |e| {
-        if (e.kind != .hidden) continue;
         const z = try arena.dupeZ(u8, e.path);
-        const ty = fileType(linux.AT.FDCWD, z, true) orelse continue;
-        if (ty == linux.S.IFLNK) continue;
-        if (empties < 0) empties = try newEmpties();
-        const src: [*:0]const u8 = if (ty == linux.S.IFDIR) "dir" else "file";
-        const rc = linux.syscall3(.open_tree, @intCast(empties), @intFromPtr(src), OPEN_TREE_CLONE | o_cloexec);
-        if (!ok(rc)) return error.Populate;
-        const cover: i32 = @intCast(rc);
-        defer _ = linux.close(cover);
-        try setAttr(cover, MOUNT_ATTR_RDONLY, false);
-        if (!ok(linux.move_mount(cover, "", linux.AT.FDCWD, z, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-            return error.Populate;
+        switch (e.kind) {
+            .hidden => {
+                const ty = fileType(linux.AT.FDCWD, z, true) orelse continue;
+                if (ty == linux.S.IFLNK) continue;
+                if (ty == linux.S.IFDIR) {
+                    try coverHiddenDirectory(arena, entries, e.path, linux.AT.FDCWD, z);
+                    continue;
+                }
+                if (empties < 0) empties = try newEmpties();
+                const rc = linux.syscall3(.open_tree, @intCast(empties), @intFromPtr("file"), OPEN_TREE_CLONE | o_cloexec);
+                if (!ok(rc)) return error.Populate;
+                const cover: i32 = @intCast(rc);
+                defer _ = linux.close(cover);
+                try setAttr(cover, MOUNT_ATTR_RDONLY, false);
+                if (!ok(linux.move_mount(cover, "", linux.AT.FDCWD, z, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
+                    return error.Populate;
+            },
+            .read_only, .read_write, .socket => {
+                if (e.clone < 0) continue;
+                if (!ok(linux.move_mount(e.clone, "", linux.AT.FDCWD, z, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
+                    return error.Populate;
+            },
+            .list_only => {},
+        }
     }
+}
+
+/// Clone a read-only, read-write or socket path from the current root with
+/// its submounts (read-only clones made read-only), or record the target of
+/// a symbolic link at the path. Other kinds and missing paths are left as
+/// they are.
+fn cloneGrant(arena: std.mem.Allocator, e: *Entry) Error!void {
+    if (e.kind != .read_only and e.kind != .read_write and e.kind != .socket) return;
+    const z = try arena.dupeZ(u8, e.path);
+    const ty = fileType(linux.AT.FDCWD, z, true) orelse return;
+    if (ty == linux.S.IFLNK) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = linux.readlink(z, &buf, buf.len);
+        if (!ok(n)) return;
+        e.link = try arena.dupe(u8, buf[0..n]);
+        return;
+    }
+    e.is_dir = ty == linux.S.IFDIR;
+    const rc = linux.syscall3(.open_tree, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(z.ptr), OPEN_TREE_CLONE | AT_RECURSIVE | o_cloexec);
+    if (!ok(rc)) return error.Clone;
+    e.clone = @intCast(rc);
+    if (e.kind == .read_only) try setAttr(e.clone, MOUNT_ATTR_RDONLY, true);
+}
+
+fn closeClones(entries: []const Entry) void {
+    for (entries) |e| if (e.clone >= 0) {
+        _ = linux.close(e.clone);
+    };
+}
+
+/// True when `path` lies strictly below one of the hidden paths.
+fn insideHidden(entries: []const Entry, path: []const u8) bool {
+    for (entries) |h| {
+        if (h.kind == .hidden and isBelow(path, h.path)) return true;
+    }
+    return false;
 }
 
 /// Mount a read-only tmpfs over the hidden directory `hidden` (at `rel` below
@@ -316,12 +356,10 @@ fn isBelow(path: []const u8, dir: []const u8) bool {
     return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
 }
 
-/// A detached tmpfs with an empty directory "dir" (mode 0555) and an empty
-/// file "file" (mode 0444).
+/// A detached tmpfs with an empty file "file" (mode 0444).
 fn newEmpties() Error!i32 {
     const mnt = try newTmpfs("0555");
     errdefer _ = linux.close(mnt);
-    if (!ok(linux.mkdirat(mnt, "dir", 0o555))) return error.Tmpfs;
     const f = linux.openat(mnt, "file", .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o444);
     if (!ok(f)) return error.Tmpfs;
     _ = linux.close(@intCast(f));
@@ -418,57 +456,100 @@ test "a child gets a root with only the granted paths" {
     try std.testing.expect(probe());
 }
 
-test "grants inside hidden directories stay reachable, the rest of the hidden directories does not" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    var top_buf: [64]u8 = undefined;
-    const top = try std.fmt.bufPrint(&top_buf, "/tmp/agent-jail-mountns-{d}", .{linux.getpid()});
+/// Files below /tmp for the hidden-path tests: `at(i)` is `layout[i]` below
+/// a directory of this process.
+const TestTree = struct {
     // Directories end in "/", files do not.
-    const layout = [_][]const u8{ "/", "/d/", "/d/w/", "/d/w/f", "/d/secret", "/d/x/", "/d/x/y/", "/d/x/y/g" };
-    var paths: [layout.len][96:0]u8 = undefined;
-    var made: usize = 0;
-    defer while (made > 0) {
-        made -= 1;
-        if (!ok(linux.unlink(&paths[made]))) _ = linux.rmdir(&paths[made]);
-    };
-    for (layout, 0..) |p, i| {
-        const is_dir = p[p.len - 1] == '/';
-        _ = try std.fmt.bufPrintZ(&paths[i], "{s}{s}", .{ top, if (is_dir) p[0 .. p.len - 1] else p });
-        if (is_dir) {
-            try std.testing.expect(ok(linux.mkdir(&paths[i], 0o755)));
-        } else {
-            const fd = linux.open(&paths[i], .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o644);
-            try std.testing.expect(ok(fd));
-            _ = linux.close(@intCast(fd));
-        }
-        made += 1;
-    }
-    const path = struct {
-        fn at(all: *const [layout.len][96:0]u8, i: usize) []const u8 {
-            return std.mem.sliceTo(&all[i], 0);
-        }
-    }.at;
+    const layout = [_][]const u8{ "/", "/d/", "/d/w/", "/d/w/f", "/d/secret", "/d/x/", "/d/x/y/", "/d/x/y/g", "/s/", "/s/f" };
+    paths: [layout.len][96:0]u8 = undefined,
+    made: usize = 0,
 
-    const fork_rc: isize = @bitCast(linux.fork());
-    try std.testing.expect(fork_rc >= 0);
-    if (fork_rc == 0) {
-        enter(null) catch linux.exit_group(1);
-        _ = linux.chdir("/");
-        // --rw T --hide T/d --rw T/d/w --hide T/d/x --ro T/d/x/y
-        apply(.{
-            .read_write = &.{ path(&paths, 0), path(&paths, 2) },
-            .read_only = &.{path(&paths, 6)},
-            .hidden = &.{ path(&paths, 1), path(&paths, 5) },
-        }, null) catch linux.exit_group(2);
-        if (fileType(linux.AT.FDCWD, &paths[4], true) != null) linux.exit_group(3);
-        const w = linux.open(&paths[3], .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-        if (!ok(w)) linux.exit_group(4);
-        if (fileType(linux.AT.FDCWD, &paths[7], true) == null) linux.exit_group(5);
-        if (ok(linux.open(&paths[7], .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0))) linux.exit_group(6);
-        linux.exit_group(0);
+    fn create(t: *TestTree) !void {
+        var top_buf: [64]u8 = undefined;
+        const top = try std.fmt.bufPrint(&top_buf, "/tmp/agent-jail-mountns-{d}", .{linux.getpid()});
+        for (layout, 0..) |p, i| {
+            const is_dir = p[p.len - 1] == '/';
+            _ = try std.fmt.bufPrintZ(&t.paths[i], "{s}{s}", .{ top, if (is_dir) p[0 .. p.len - 1] else p });
+            if (is_dir) {
+                try std.testing.expect(ok(linux.mkdir(&t.paths[i], 0o755)));
+            } else {
+                const fd = linux.open(&t.paths[i], .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o644);
+                try std.testing.expect(ok(fd));
+                _ = linux.close(@intCast(fd));
+            }
+            t.made += 1;
+        }
     }
-    var status: u32 = 0;
-    while (linux.errno(linux.waitpid(@intCast(fork_rc), &status, 0)) == .INTR) {}
-    // Exit 2: apply failed; 3: the hidden file is visible; 4: the nested read-write grant is not writable;
-    // 5: the read-only grant inside the nested hidden directory is missing; 6: it is writable.
+
+    fn remove(t: *TestTree) void {
+        while (t.made > 0) {
+            t.made -= 1;
+            if (!ok(linux.unlink(&t.paths[t.made]))) _ = linux.rmdir(&t.paths[t.made]);
+        }
+    }
+
+    fn at(t: *const TestTree, i: usize) []const u8 {
+        return std.mem.sliceTo(&t.paths[i], 0);
+    }
+
+    fn exists(t: *const TestTree, i: usize) bool {
+        return fileType(linux.AT.FDCWD, &t.paths[i], true) != null;
+    }
+
+    fn writable(t: *const TestTree, i: usize) bool {
+        const fd = linux.open(&t.paths[i], .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+        if (!ok(fd)) return false;
+        _ = linux.close(@intCast(fd));
+        return true;
+    }
+
+    /// Exit status of a child that applies `g` in new namespaces and checks
+    /// the layout hiding the policies below share: hidden T/d, T/d/x and T/s,
+    /// read-write T/d/w and T/s, read-only T/d/x/y. Exit 2: apply failed;
+    /// 3: T/d/secret is visible; 4: T/d/w/f is not writable; 5: T/d/x/y/g is
+    /// missing; 6: it is writable; 7: T/s/f (hidden and granted) is visible.
+    fn statusInChild(t: *const TestTree, g: Grants) !u32 {
+        const fork_rc: isize = @bitCast(linux.fork());
+        try std.testing.expect(fork_rc >= 0);
+        if (fork_rc == 0) {
+            enter(null) catch linux.exit_group(1);
+            _ = linux.chdir("/");
+            apply(g, null) catch linux.exit_group(2);
+            if (t.exists(4)) linux.exit_group(3);
+            if (!t.writable(3)) linux.exit_group(4);
+            if (!t.exists(7)) linux.exit_group(5);
+            if (t.writable(7)) linux.exit_group(6);
+            if (t.exists(9)) linux.exit_group(7);
+            linux.exit_group(0);
+        }
+        var status: u32 = 0;
+        while (linux.errno(linux.waitpid(@intCast(fork_rc), &status, 0)) == .INTR) {}
+        return status;
+    }
+};
+
+test "grants inside hidden directories stay reachable, the rest of them and a hidden grant do not" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var t: TestTree = .{};
+    defer t.remove();
+    try t.create();
+    const status = try t.statusInChild(.{
+        .read_write = &.{ t.at(0), t.at(2), t.at(8) },
+        .read_only = &.{t.at(6)},
+        .hidden = &.{ t.at(1), t.at(5), t.at(8) },
+    });
+    try std.testing.expectEqual(@as(u32, 0), status);
+}
+
+test "under a grant of / grants inside hidden directories stay reachable, the rest of them and a hidden grant do not" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var t: TestTree = .{};
+    defer t.remove();
+    try t.create();
+    const status = try t.statusInChild(.{
+        .read_write = &.{ t.at(2), t.at(8) },
+        .read_only = &.{ "/", t.at(6) },
+        .hidden = &.{ t.at(1), t.at(5), t.at(8) },
+    });
     try std.testing.expectEqual(@as(u32, 0), status);
 }

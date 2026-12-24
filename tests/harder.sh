@@ -84,11 +84,19 @@ test_hide_prefix_of_rw() {
 }
 
 test_same_path_in_hide_and_rw() {
-  echo "test: --hide /X --rw /X (same path) — --rw wins (applied later)"
+  echo "test: --hide /X --rw /X (same path) → X stays hidden"
+  if [[ "$(uname -s)" == "Linux" && -z "$(landlock_system_ro)" ]]; then
+    skip "same-path hide (needs Landlock without --uid)"; return
+  fi
   mkdir -p "$TMP/both"
-  "$BIN" --hide "$TMP/both" --rw "$TMP/both" $(landlock_system_ro) -- "$TRUE"
+  echo "visible" > "$TMP/both/f"
+  out=$("$BIN" --hide "$TMP/both" --rw "$TMP/both" $(landlock_system_ro) -- "$CAT" "$TMP/both/f" 2>/dev/null)
   rc=$?
-  [[ $rc -eq 0 ]] && ok "no crash, no error (defined behavior)" || fail "exit $rc"
+  if [[ $rc -ne 0 && -z "$out" ]]; then
+    ok "hidden wins (rc=$rc)"
+  else
+    fail "read the hidden path: rc=$rc out='$out'"
+  fi
 }
 
 # ── 4. Command not executable / is directory / segfaults ───────────

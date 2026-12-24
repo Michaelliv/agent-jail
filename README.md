@@ -38,7 +38,7 @@ Three verbs describe what the sandbox can do with a path:
 |---|---|
 | `--rw PATH` | Sandbox can read and write under `PATH`. Created if missing. Repeatable. |
 | `--ro PATH` | Sandbox can read (and execute) under `PATH`, and not write. Enforced by Landlock or the macOS Sandbox kext (there, paths outside the verbs stay readable). A missing path is an error unless `--best-effort`. Repeatable. |
-| `--hide PATH` | Sandbox can't touch `PATH`. Enforced by the macOS Sandbox kext (the more specific path wins: a hidden folder inside an `--rw` tree stays denied, an `--rw` folder inside a hidden tree is open), the uid switch (0700, owned by the caller), or Landlock (default-deny) when `PATH` lies outside every granted path: Landlock only grants, so inside an `--rw`/`--ro` tree it cannot deny. An existing `PATH` is set to mode 0700 on the host when agent-jail may change it. Repeatable. |
+| `--hide PATH` | Sandbox can't touch `PATH`. Enforced by the macOS Sandbox kext (the more specific path wins: a hidden folder inside an `--rw` tree stays denied, an `--rw` folder inside a hidden tree is open), the uid switch (0700, owned by the caller), or Landlock (default-deny) when `PATH` lies outside every granted path: Landlock only grants, so inside an `--rw`/`--ro` tree it cannot deny. A `PATH` also given to `--rw`/`--ro`/`--list` stays hidden on every backend (the grant is dropped). An existing `PATH` is set to mode 0700 on the host when agent-jail may change it. Repeatable. |
 
 Plus one shorthand, a directory-listing grant and some operational knobs:
 
@@ -209,7 +209,8 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   links into `/usr`), `/proc`, `/dev/null`; without the loader's
   directories the launch fails with `agent-jail: exec failed`. A policy
   that grants `/` itself keeps the host's root and only covers the hidden
-  paths. A working directory outside the policy is replaced by `/` with a
+  paths (grants inside them stay reachable). A path both granted and
+  hidden is hidden; a grant inside a hidden path is reachable. A working directory outside the policy is replaced by `/` with a
   warning on stderr. Without Landlock, `/proc/PID/root` of the uid's
   processes outside the sandbox stays reachable (reported in
   `notEnforced`). The flag form uses it only with the network or require

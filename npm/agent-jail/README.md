@@ -69,8 +69,9 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   line per such limit.
 - Paths are absolute. A hidden path inside a granted tree is enforced by
   the mount namespace, the uid switch and Seatbelt (the more specific path
-  wins); where Landlock alone enforces the file rules it stays readable
-  (inside a list-only path: listable), which `notEnforced` reports.
+  wins; a path both granted and hidden is hidden on every mechanism); where
+  Landlock alone enforces the file rules it stays readable (inside a
+  list-only path: listable), which `notEnforced` reports.
 - Under the mount namespace a path outside the policy does not exist, so
   the policy names what the command needs: the dynamic loader's
   directories (`/lib`, `/lib64`, also where they are links into `/usr`),
