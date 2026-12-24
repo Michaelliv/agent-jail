@@ -10,8 +10,11 @@
 
 const std = @import("std");
 
+const builtin = @import("builtin");
 const Args = @import("args.zig");
 const sandbox = @import("sandbox.zig");
+const policy = @import("policy.zig");
+const probe = @import("probe.zig");
 
 pub fn main(init: std.process.Init) !u8 {
     var stderr_buf: [1024]u8 = undefined;
@@ -28,13 +31,13 @@ pub fn main(init: std.process.Init) !u8 {
 
     const argv = try init.minimal.args.toSlice(arena);
 
-    const parsed = Args.parse(arena, argv) catch |err| switch (err) {
+    var parsed = Args.parse(arena, argv) catch |err| switch (err) {
         error.HelpRequested => {
             try printUsage(stderr);
             return 0;
         },
         error.VersionRequested => {
-            try stdout.writeAll("agent-jail 0.5.1\n");
+            try stdout.writeAll("agent-jail " ++ probe.version ++ "\n");
             try stdout.flush();
             return 0;
         },
@@ -45,11 +48,51 @@ pub fn main(init: std.process.Init) !u8 {
         },
     };
 
+    var pol: ?policy.Policy = null;
+    if (parsed.policy_fd) |fd| {
+        if (parsed.hasPolicyFlags()) {
+            try stderr.writeAll("agent-jail: --policy-fd replaces the path, identity, socket and --best-effort flags; pass one or the other\n");
+            try stderr.flush();
+            return 2;
+        }
+        const bytes = readAll(arena, fd) catch {
+            try stderr.writeAll("agent-jail: cannot read the policy descriptor\n");
+            try stderr.flush();
+            return 2;
+        };
+        var diag: policy.Diagnostic = .{};
+        pol = policy.parse(arena, bytes, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.InvalidPolicy => {
+                if (diag.field.len > 0) {
+                    try stderr.print("agent-jail: invalid policy: {s}: {s}\n", .{ diag.field, diag.message });
+                } else {
+                    try stderr.print("agent-jail: invalid policy: {s}\n", .{diag.message});
+                }
+                try stderr.flush();
+                return 2;
+            },
+        };
+    }
+
+    if (parsed.probe) {
+        const host = probe.detect(true);
+        const report: ?probe.Report = if (pol) |p| probe.decide(host, p, probe.forcedMechanism()) else null;
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        try probe.writeJson(&aw.writer, host, report);
+        try stdout.writeAll(aw.written());
+        try stdout.writeAll("\n");
+        try stdout.flush();
+        return 0;
+    }
+
     if (parsed.command.len == 0) {
         try stderr.writeAll("agent-jail: missing command after --\n");
         try stderr.flush();
         return 2;
     }
+
+    if (pol) |p| return runPolicy(init.gpa, &parsed, p, stderr);
 
     // --ro is enforced by Landlock (Linux) or the macOS Sandbox kext.
     // Without one of those, the kernel can't honor the read-only contract;
@@ -103,11 +146,82 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
 
-    return sandbox.spawnAndWait(init.gpa, parsed, ids, plan) catch |err| {
+    return sandbox.spawnAndWait(init.gpa, parsed, ids, plan, .{}) catch |err| {
         try stderr.print("agent-jail: spawn failed: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return 1;
     };
+}
+
+/// Spawn under a policy read from `--policy-fd`: the probe decides the
+/// mechanisms, and a limit no mechanism enforces stops the spawn under
+/// `require: "all"` or prints one warning line under "best-effort".
+fn runPolicy(gpa: std.mem.Allocator, parsed: *Args.Parsed, p: policy.Policy, stderr: *std.Io.Writer) !u8 {
+    const host = probe.detect(p.network.limited());
+    const report = probe.decide(host, p, probe.forcedMechanism());
+    for (report.notEnforced()) |line| {
+        if (p.require == .all) {
+            try stderr.print("agent-jail: not enforced: {s}\n", .{line});
+        } else {
+            try stderr.print("agent-jail: warning: not enforced: {s}\n", .{line});
+        }
+    }
+    try stderr.flush();
+    if (report.notEnforced().len > 0 and p.require == .all) return 1;
+
+    var unix_sockets: std.ArrayList([]const u8) = .empty;
+    if (p.network == .endpoints) {
+        const e = p.network.endpoints;
+        if (e.endpoint == .unix) try unix_sockets.append(gpa, e.endpoint.unix);
+        try unix_sockets.appendSlice(gpa, e.unix_sockets);
+    }
+    defer unix_sockets.deinit(gpa);
+
+    parsed.rw = p.read_write;
+    parsed.ro = p.read_only;
+    parsed.list = p.list_only;
+    parsed.hide = p.hidden;
+    parsed.best_effort = p.require == .best_effort;
+    parsed.require = p.require;
+    parsed.network = p.network;
+    parsed.unix_sockets = if (builtin.os.tag == .macos) unix_sockets.items else &.{};
+    if (p.identity) |id| {
+        if (host.root) {
+            parsed.uid = id.uid;
+            parsed.gid = id.gid;
+        }
+    }
+
+    const plan = sandbox.pickPlan(parsed.*);
+    const ids: sandbox.Ids = .{ .uid = parsed.uid orelse 0, .gid = parsed.gid orelse parsed.uid orelse 0 };
+    sandbox.applyPermissions(parsed.*, ids) catch |err| {
+        try stderr.print("agent-jail: applyPermissions failed: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        return 1;
+    };
+    return sandbox.spawnAndWait(gpa, parsed.*, ids, plan, report) catch |err| {
+        try stderr.print("agent-jail: spawn failed: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        return 1;
+    };
+}
+
+/// Read descriptor `fd` to EOF (at most 1 MiB), then close it.
+fn readAll(arena: std.mem.Allocator, fd: i32) ![]u8 {
+    defer _ = std.c.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) break;
+        try out.appendSlice(arena, buf[0..@intCast(n)]);
+        if (out.items.len > 1 << 20) return error.TooLarge;
+    }
+    return out.items;
 }
 
 fn printUsage(w: *std.Io.Writer) !void {
@@ -152,6 +266,15 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  --best-effort          Don't fail when a requested protection can't
         \\                         be delivered by the host. Warn once on stderr
         \\                         and continue with whatever backend(s) apply.
+        \\
+        \\Policy (in place of the path, identity and socket flags):
+        \\  --policy-fd N          Read the policy JSON from descriptor N: files,
+        \\                         network (open | none | endpoints), identity,
+        \\                         require. See npm/agent-jail/src/index.ts.
+        \\  --refused-fd N         Write one JSON line per refused connection to
+        \\                         descriptor N (seccomp handler only).
+        \\  --probe                Print the host's mechanisms as JSON (with
+        \\                         --policy-fd: also the mechanism per limit).
         \\
         \\Info:
         \\  -h, --help             Show this help.

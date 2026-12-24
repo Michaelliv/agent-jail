@@ -1,0 +1,380 @@
+//! Host probe and mechanism choice.
+//!
+//! `detect` measures what this host offers (each check runs the real system
+//! call in a throwaway child, so a container's seccomp profile or a disabled
+//! sysctl shows as missing). `decide` picks, for one policy, the mechanism
+//! that enforces each limit; the launcher uses the same `decide` when it
+//! spawns, so `agent-jail --probe` and a real spawn never disagree.
+//! `writeJson` prints both for `--probe` (the TypeScript `probe()` reads it).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const policy_mod = @import("policy.zig");
+const landlock = @import("landlock.zig");
+const pidns = @import("pidns.zig");
+const netns = @import("netns.zig");
+const seccomp = @import("seccomp.zig");
+
+const Policy = policy_mod.Policy;
+
+pub const version = "0.6.0";
+
+/// Network mechanisms built into this launcher; `decide` never picks one
+/// that is not.
+const handler_built = seccomp.implemented;
+const namespace_built = netns.implemented;
+const seatbelt_network_built = false;
+
+pub const Host = struct {
+    os: []const u8 = @tagName(builtin.os.tag),
+    arch: []const u8 = @tagName(builtin.cpu.arch),
+    kernel: []const u8 = "",
+    /// Effective uid 0: the uid switch is possible.
+    root: bool = false,
+    /// 0 when Landlock is missing or disabled.
+    landlock_abi: u32 = 0,
+    /// unshare(user + network) with id maps works (unprivileged user namespaces).
+    user_namespaces: bool = false,
+    /// unshare(user + mount + PID) with a /proc mount works (agent-jail's PID namespace layer).
+    pid_namespace: bool = false,
+    /// unshare(user + network) works and loopback can be brought up inside.
+    network_namespaces: bool = false,
+    /// An nftables redirect rule can be installed inside such a namespace and
+    /// the original destination read back (connection tracking).
+    namespace_redirect: bool = false,
+    seccomp_filter: bool = false,
+    /// SECCOMP_FILTER_FLAG_NEW_LISTENER works (no listener higher in the tree).
+    seccomp_notify: bool = false,
+    /// SECCOMP_IOCTL_NOTIF_ADDFD (Linux 5.9).
+    seccomp_addfd: bool = false,
+    /// SECCOMP_ADDFD_FLAG_SEND (Linux 5.14).
+    seccomp_addfd_send: bool = false,
+    /// The conntrack module is loaded on the host kernel.
+    conntrack: bool = false,
+    cap_net_admin: bool = false,
+    cap_sys_ptrace: bool = false,
+    /// The kernel is gVisor's Sentry.
+    gvisor: bool = false,
+    /// /.dockerenv exists.
+    container: bool = false,
+};
+
+pub const FilesMechanism = enum {
+    @"mount-namespace",
+    landlock,
+    seatbelt,
+    @"windows-acl",
+    @"uid-only",
+    none,
+};
+
+pub const NetworkMechanism = enum {
+    @"network-namespace",
+    @"seccomp-handler",
+    seatbelt,
+    wfp,
+    none,
+};
+
+pub const max_not_enforced = 8;
+
+pub const Report = struct {
+    files: FilesMechanism = .none,
+    network: NetworkMechanism = .none,
+    redirects: bool = false,
+    /// Landlock's TCP port rule is added as a second layer.
+    landlock_port_rule: bool = false,
+    not_enforced_buf: [max_not_enforced][]const u8 = undefined,
+    not_enforced_len: usize = 0,
+
+    pub fn notEnforced(self: *const Report) []const []const u8 {
+        return self.not_enforced_buf[0..self.not_enforced_len];
+    }
+
+    fn add(self: *Report, line: []const u8) void {
+        if (self.not_enforced_len < max_not_enforced) {
+            self.not_enforced_buf[self.not_enforced_len] = line;
+            self.not_enforced_len += 1;
+        }
+    }
+};
+
+/// Which network mechanism the caller forces, for tests that exercise one
+/// mechanism on a host that offers several (`AGENT_JAIL_NETWORK_MECHANISM`).
+pub const Force = enum { auto, network_namespace, seccomp_handler };
+
+pub fn forcedMechanism() Force {
+    const v = std.c.getenv("AGENT_JAIL_NETWORK_MECHANISM") orelse return .auto;
+    const s = std.mem.span(v);
+    if (std.mem.eql(u8, s, "network-namespace")) return .network_namespace;
+    if (std.mem.eql(u8, s, "seccomp-handler")) return .seccomp_handler;
+    return .auto;
+}
+
+// ── detection ───────────────────────────────────────────────────────
+
+var kernel_buf: [65]u8 = undefined;
+
+/// `network`: also probe the network mechanisms (two more throwaway
+/// children); a spawn with an open network skips them.
+pub fn detect(network: bool) Host {
+    var h: Host = .{};
+    const uts = std.posix.uname();
+    const rel = std.mem.sliceTo(&uts.release, 0);
+    @memcpy(kernel_buf[0..rel.len], rel);
+    h.kernel = kernel_buf[0..rel.len];
+    h.root = std.c.geteuid() == 0;
+    if (builtin.os.tag != .linux) return h;
+
+    h.landlock_abi = landlock.probeAbi() catch 0;
+    h.pid_namespace = pidns.probe();
+    if (network) {
+        const ns = netns.probe();
+        h.network_namespaces = ns.namespaces;
+        h.user_namespaces = ns.namespaces;
+        h.namespace_redirect = ns.redirect;
+        const sc = seccomp.probe();
+        h.seccomp_filter = sc.filter;
+        h.seccomp_notify = sc.notify;
+        h.seccomp_addfd = sc.addfd;
+        h.seccomp_addfd_send = sc.addfd_send;
+    }
+    h.conntrack = pathExists("/proc/sys/net/netfilter/nf_conntrack_max");
+    const caps = effectiveCaps();
+    h.cap_net_admin = caps & (1 << 12) != 0;
+    h.cap_sys_ptrace = caps & (1 << 19) != 0;
+    const ver = std.mem.sliceTo(&uts.version, 0);
+    h.gvisor = std.mem.eql(u8, ver, "#1 SMP Sun Jan 10 15:06:54 PST 2016");
+    h.container = pathExists("/.dockerenv");
+    return h;
+}
+
+fn pathExists(path: [*:0]const u8) bool {
+    return std.c.access(path, 0) == 0;
+}
+
+/// CapEff from /proc/self/status, 0 when unreadable.
+fn effectiveCaps() u64 {
+    const fd = std.c.open("/proc/self/status", .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return 0;
+    defer _ = std.c.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    if (n <= 0) return 0;
+    const text = buf[0..@intCast(n)];
+    const key = "CapEff:\t";
+    const at = std.mem.indexOf(u8, text, key) orelse return 0;
+    const start = at + key.len;
+    const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+    return std.fmt.parseInt(u64, text[start..end], 16) catch 0;
+}
+
+// ── decision ────────────────────────────────────────────────────────
+
+pub fn decide(host: Host, p: Policy, force: Force) Report {
+    var r: Report = .{};
+    const is_linux = std.mem.eql(u8, host.os, "linux");
+    const is_macos = std.mem.eql(u8, host.os, "macos");
+
+    if (is_macos) {
+        if (p.hasFileRules()) r.files = .seatbelt;
+        if (p.network.limited()) {
+            if (seatbelt_network_built) r.network = .seatbelt else r.add("network: this launcher has no Seatbelt network rules");
+        }
+        if (p.identity != null and !host.root) r.add("identity: switching to another uid needs root");
+        return r;
+    }
+    if (!is_linux) {
+        if (p.hasFileRules()) r.add("files: no file mechanism on this platform");
+        if (p.network.limited()) r.add("network: no network mechanism on this platform");
+        return r;
+    }
+
+    const uid_switch = p.identity != null and host.root;
+    if (p.identity != null and !host.root) r.add("identity: switching to another uid needs root");
+    if (p.hasFileRules()) {
+        if (host.landlock_abi >= 1) {
+            r.files = .landlock;
+        } else {
+            r.files = if (uid_switch) .@"uid-only" else .none;
+            r.add(if (uid_switch)
+                "files: Landlock is not available; only the uid's permissions limit paths"
+            else
+                "files: Landlock is not available; path rules are not enforced");
+        }
+    } else if (uid_switch) {
+        r.files = .@"uid-only";
+    }
+
+    switch (p.network) {
+        .open => {},
+        .none, .endpoints => {
+            const e: ?policy_mod.Endpoints = if (p.network == .endpoints) p.network.endpoints else null;
+            const handler_ok = handler_built and host.seccomp_notify and host.seccomp_addfd;
+            const namespace_ok = namespace_built and host.network_namespaces;
+            // The seccomp handler limits Unix socket connections too; the
+            // network namespace cannot (pathname sockets are file system
+            // objects), so it is preferred only where the handler is missing.
+            const use_handler = switch (force) {
+                .seccomp_handler => handler_ok,
+                .network_namespace => false,
+                .auto => handler_ok,
+            };
+            const use_namespace = !use_handler and namespace_ok and force != .seccomp_handler;
+            if (use_handler) {
+                r.network = .@"seccomp-handler";
+                r.redirects = e != null and e.?.redirect;
+                r.landlock_port_rule = host.landlock_abi >= 4;
+            } else if (use_namespace) {
+                r.network = .@"network-namespace";
+                r.redirects = e != null and e.?.redirect and host.namespace_redirect;
+                r.landlock_port_rule = host.landlock_abi >= 4 and e != null and !r.redirects and !e.?.allow_loopback_listen;
+                r.add("network: connections to Unix sockets outside the policy are not limited (the network namespace does not cover them)");
+                if (e != null and e.?.dns == .synthetic and !host.namespace_redirect)
+                    r.add("network: synthetic name answers need the namespace redirect, which this host lacks; names are refused");
+            } else {
+                r.add("network: needs a network namespace or seccomp user notification with descriptor injection (Linux 5.9); this host has neither");
+            }
+        },
+    }
+    return r;
+}
+
+// ── JSON ────────────────────────────────────────────────────────────
+
+pub fn writeJson(w: *std.Io.Writer, host: Host, report: ?Report) std.Io.Writer.Error!void {
+    var s: std.json.Stringify = .{ .writer = w, .options = .{} };
+    try s.beginObject();
+    try s.objectField("version");
+    try s.write(version);
+    try s.objectField("host");
+    try s.beginObject();
+    inline for (.{
+        .{ "os", host.os },                              .{ "arch", host.arch },
+        .{ "kernel", host.kernel },                      .{ "root", host.root },
+        .{ "landlockAbi", host.landlock_abi },           .{ "userNamespaces", host.user_namespaces },
+        .{ "pidNamespace", host.pid_namespace },
+        .{ "networkNamespaces", host.network_namespaces }, .{ "namespaceRedirect", host.namespace_redirect },
+        .{ "seccompFilter", host.seccomp_filter },       .{ "seccompNotify", host.seccomp_notify },
+        .{ "seccompAddfd", host.seccomp_addfd },         .{ "seccompAddfdSend", host.seccomp_addfd_send },
+        .{ "conntrack", host.conntrack },                .{ "capNetAdmin", host.cap_net_admin },
+        .{ "capSysPtrace", host.cap_sys_ptrace },        .{ "gvisor", host.gvisor },
+        .{ "container", host.container },
+    }) |kv| {
+        try s.objectField(kv[0]);
+        try s.write(kv[1]);
+    }
+    try s.endObject();
+    if (report) |r| {
+        try s.objectField("report");
+        try s.beginObject();
+        try s.objectField("files");
+        try s.write(@tagName(r.files));
+        try s.objectField("network");
+        try s.write(@tagName(r.network));
+        try s.objectField("redirects");
+        try s.write(r.redirects);
+        try s.objectField("landlockPortRule");
+        try s.write(r.landlock_port_rule);
+        try s.objectField("notEnforced");
+        try s.beginArray();
+        for (r.notEnforced()) |line| try s.write(line);
+        try s.endArray();
+        try s.endObject();
+    }
+    try s.endObject();
+}
+
+// ── tests ────────────────────────────────────────────────────────────
+
+const linux_host: Host = .{
+    .os = "linux",
+    .root = true,
+    .landlock_abi = 8,
+    .user_namespaces = true,
+    .network_namespaces = true,
+    .namespace_redirect = true,
+    .seccomp_filter = true,
+    .seccomp_notify = true,
+    .seccomp_addfd = true,
+    .seccomp_addfd_send = true,
+};
+
+fn endpointsPolicy(redirect: bool) Policy {
+    return .{
+        .read_only = &.{"/usr"},
+        .read_write = &.{"/work"},
+        .network = .{ .endpoints = .{ .endpoint = .{ .tcp = .{ .host = "127.0.0.1", .port = 9 } }, .redirect = redirect, .dns = .synthetic } },
+        .identity = .{ .uid = 1001, .gid = 1001 },
+    };
+}
+
+test "open network: files by Landlock, nothing for the network" {
+    const r = decide(linux_host, .{ .read_only = &.{"/usr"}, .identity = .{ .uid = 1, .gid = 1 } }, .auto);
+    try std.testing.expectEqual(FilesMechanism.landlock, r.files);
+    try std.testing.expectEqual(NetworkMechanism.none, r.network);
+    try std.testing.expectEqual(@as(usize, 0), r.notEnforced().len);
+}
+
+test "endpoints on a host with both: the seccomp handler, with Landlock's port rule" {
+    if (!handler_built) return error.SkipZigTest;
+    const r = decide(linux_host, endpointsPolicy(true), .auto);
+    try std.testing.expectEqual(NetworkMechanism.@"seccomp-handler", r.network);
+    try std.testing.expect(r.redirects);
+    try std.testing.expect(r.landlock_port_rule);
+    try std.testing.expectEqual(@as(usize, 0), r.notEnforced().len);
+}
+
+test "endpoints forced to the namespace: Unix sockets are reported as not limited" {
+    if (!namespace_built) return error.SkipZigTest;
+    const r = decide(linux_host, endpointsPolicy(true), .network_namespace);
+    try std.testing.expectEqual(NetworkMechanism.@"network-namespace", r.network);
+    try std.testing.expect(r.redirects);
+    try std.testing.expect(!r.landlock_port_rule);
+    try std.testing.expectEqual(@as(usize, 1), r.notEnforced().len);
+}
+
+test "no Landlock, no notification, not root: everything is reported" {
+    var h = linux_host;
+    h.root = false;
+    h.landlock_abi = 0;
+    h.seccomp_notify = false;
+    h.network_namespaces = false;
+    const r = decide(h, endpointsPolicy(true), .auto);
+    try std.testing.expectEqual(FilesMechanism.none, r.files);
+    try std.testing.expectEqual(NetworkMechanism.none, r.network);
+    try std.testing.expectEqual(@as(usize, 3), r.notEnforced().len);
+    try std.testing.expectEqualStrings("identity: switching to another uid needs root", r.notEnforced()[0]);
+}
+
+test "root without Landlock: uid-only files" {
+    if (!handler_built) return error.SkipZigTest;
+    var h = linux_host;
+    h.landlock_abi = 0;
+    const r = decide(h, endpointsPolicy(false), .auto);
+    try std.testing.expectEqual(FilesMechanism.@"uid-only", r.files);
+    try std.testing.expectEqual(NetworkMechanism.@"seccomp-handler", r.network);
+    try std.testing.expect(!r.redirects);
+    try std.testing.expect(!r.landlock_port_rule);
+}
+
+test "macOS: Seatbelt for files and network, never redirects" {
+    if (!seatbelt_network_built) return error.SkipZigTest;
+    var h = linux_host;
+    h.os = "macos";
+    const r = decide(h, endpointsPolicy(true), .auto);
+    try std.testing.expectEqual(FilesMechanism.seatbelt, r.files);
+    try std.testing.expectEqual(NetworkMechanism.seatbelt, r.network);
+    try std.testing.expect(!r.redirects);
+}
+
+test "report JSON carries every field" {
+    if (!handler_built) return error.SkipZigTest;
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeJson(&aw.writer, linux_host, decide(linux_host, endpointsPolicy(true), .auto));
+    const out = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"network\":\"seccomp-handler\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"landlockAbi\":8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"notEnforced\":[]") != null);
+}

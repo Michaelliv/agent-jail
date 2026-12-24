@@ -90,6 +90,46 @@ launch is not evidence that socket isolation is available.
 
 This flag does not restrict TCP/UDP, listening sockets, or socket creation.
 
+## Policy, probe and the TypeScript API
+
+In place of the flags, the launcher reads a policy as JSON from a
+descriptor, and the npm package wraps it in a TypeScript API that runs on
+Bun and Node:
+
+```ts
+import { spawn, probe, report } from "agent-jail";
+
+const policy = {
+  files: { readOnly: ["/usr", "/etc"], readWrite: [workspace], listOnly: ["/"] },
+  network: { mode: "open" },            // or "none", or "endpoints" (below)
+  identity: { uid: 1001, gid: 1001 },   // Linux, when started as root
+  require: "all",                       // or "best-effort"
+};
+await probe(policy);   // { files: "landlock", network: "none", redirects: false, notEnforced: [] }
+const jailed = await spawn("bash", ["-lc", "make test"], policy, { cwd: workspace, stdio: ["ignore", "pipe", "pipe"] });
+jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port} from pid ${r.pid}`));
+```
+
+- `spawn` starts `agent-jail --policy-fd 3 --refused-fd 4 -- COMMAND ...`:
+  the policy goes on descriptor 3, refused connections come back as JSON
+  lines on descriptor 4, and the command keeps the caller's stdio.
+- `probe(policy)` runs `agent-jail --probe --policy-fd 3` once per policy
+  shape and returns which mechanism enforces each limit on this host;
+  `report()` returns the last result for a dashboard. With
+  `require: "all"`, a limit no mechanism enforces makes `spawn` reject
+  with a `JailError` carrying the report (the launcher refuses too).
+- With `network: { mode: "endpoints", endpoint, redirect, dns }`, the
+  processes reach only `endpoint` (a loopback port or a Unix socket);
+  other TCP connections arrive there with a PROXY protocol v2 header that
+  carries the original destination and, for names agent-jail answered
+  with a synthetic address (198.18.0.0/15), the name.
+- `agent-jail/testing` exports `startReferenceEndpoint`, a listener that
+  records each connection with its header and can forward it to the
+  original destination, for tests and local development.
+
+The launcher binary is found through `AGENT_JAIL_BIN`, the platform
+package, or the repository's `zig-out/bin/agent-jail`.
+
 ## What it doesn't do
 
 agent-jail covers filesystem isolation (everywhere) and process-tree

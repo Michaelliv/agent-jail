@@ -5,6 +5,8 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
+const policy = @import("policy.zig");
+
 pub const Error = error{
     HelpRequested,
     VersionRequested,
@@ -44,7 +46,23 @@ pub const Parsed = struct {
     unix_sockets: []const []const u8 = &.{},
     cwd: ?[]const u8 = null,
     best_effort: bool = false,
+    /// `--policy-fd N`: read the policy JSON from descriptor N (until EOF).
+    policy_fd: ?i32 = null,
+    /// `--refused-fd N`: write one JSON line per refused connection to N.
+    refused_fd: ?i32 = null,
+    /// `--probe`: print the host's mechanisms as JSON and exit.
+    probe: bool = false,
+    /// From the policy; the flags cannot set it.
+    network: policy.Network = .open,
+    /// The policy's `require`; null in flag mode.
+    require: ?policy.Require = null,
     command: []const []const u8 = &.{},
+
+    /// Any of the flags that a policy replaces.
+    pub fn hasPolicyFlags(self: Parsed) bool {
+        return self.uid != null or self.gid != null or self.hide.len > 0 or self.rw.len > 0 or
+            self.ro.len > 0 or self.list.len > 0 or self.unix_sockets.len > 0 or self.best_effort;
+    }
 };
 
 pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
@@ -58,6 +76,9 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
     var gid: ?u32 = null;
     var cwd: ?[]const u8 = null;
     var best_effort = false;
+    var policy_fd: ?i32 = null;
+    var refused_fd: ?i32 = null;
+    var probe = false;
     var command: []const []const u8 = &.{};
 
     var i: usize = 1;
@@ -96,6 +117,12 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
             cwd = try takeValue(argv, &i);
         } else if (mem.eql(u8, arg, "--best-effort")) {
             best_effort = true;
+        } else if (mem.eql(u8, arg, "--policy-fd")) {
+            policy_fd = try parseFd(try takeValue(argv, &i));
+        } else if (mem.eql(u8, arg, "--refused-fd")) {
+            refused_fd = try parseFd(try takeValue(argv, &i));
+        } else if (mem.eql(u8, arg, "--probe")) {
+            probe = true;
         } else {
             return error.UnknownFlag;
         }
@@ -111,8 +138,15 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
         .unix_sockets = unix_sockets.items,
         .cwd = cwd,
         .best_effort = best_effort,
+        .policy_fd = policy_fd,
+        .refused_fd = refused_fd,
+        .probe = probe,
         .command = command,
     };
+}
+
+fn parseFd(v: []const u8) Error!i32 {
+    return std.fmt.parseInt(i32, v, 10) catch return error.InvalidNumber;
 }
 
 fn takeValue(argv: []const [:0]const u8, i: *usize) Error![]const u8 {
@@ -205,10 +239,25 @@ test "every value-taking flag rejects a missing value or command delimiter" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for ([_][:0]const u8{ "--uid", "--gid", "--hide", "--rw", "--ro", "--list", "--unix-socket", "--cwd" }) |flag| {
+    for ([_][:0]const u8{ "--uid", "--gid", "--hide", "--rw", "--ro", "--list", "--unix-socket", "--cwd", "--policy-fd", "--refused-fd" }) |flag| {
         const missing = [_][:0]const u8{ "agent-jail", flag };
         const delimiter = [_][:0]const u8{ "agent-jail", flag, "--", "true" };
         try std.testing.expectError(error.MissingValue, parse(arena, &missing));
         try std.testing.expectError(error.MissingValue, parse(arena, &delimiter));
     }
+}
+
+test "policy and refused descriptors and --probe parse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const argv = [_][:0]const u8{ "agent-jail", "--policy-fd", "3", "--refused-fd", "4", "--", "true" };
+    const parsed = try parse(arena, &argv);
+    try std.testing.expectEqual(@as(?i32, 3), parsed.policy_fd);
+    try std.testing.expectEqual(@as(?i32, 4), parsed.refused_fd);
+    try std.testing.expect(!parsed.hasPolicyFlags());
+    const probe_argv = [_][:0]const u8{ "agent-jail", "--probe" };
+    try std.testing.expect((try parse(arena, &probe_argv)).probe);
+    const bad = [_][:0]const u8{ "agent-jail", "--policy-fd", "x", "--", "true" };
+    try std.testing.expectError(error.InvalidNumber, parse(arena, &bad));
 }

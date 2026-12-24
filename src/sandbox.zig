@@ -23,6 +23,7 @@ const Args = @import("args.zig");
 const landlock = @import("landlock.zig");
 const pidns = @import("pidns.zig");
 const darwin = @import("darwin.zig");
+const probe = @import("probe.zig");
 
 pub const Ids = struct {
     uid: u32,
@@ -195,7 +196,8 @@ pub fn pickPlan(args: Args.Parsed) Plan {
 ///
 /// Not safe to call from multiple threads: signal forwarding uses a
 /// process-global slot.
-pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: Plan) Error!u8 {
+pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: Plan, report: probe.Report) Error!u8 {
+    _ = report;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

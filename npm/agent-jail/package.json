@@ -1,7 +1,7 @@
 {
   "name": "agent-jail",
   "version": "0.0.0",
-  "description": "Portable filesystem sandbox for spawning untrusted subprocesses. One static binary, picks the strongest backend available (uid switch on POSIX, Landlock on Linux 5.13+, or both layered).",
+  "description": "Sandbox for agent processes: one static launcher binary that limits files (Landlock, uid switch, Seatbelt) and the network (seccomp handler, network namespace, Seatbelt) to what a policy allows, and a TypeScript API (spawn, probe, report) for Bun and Node.",
   "license": "MIT",
   "homepage": "https://github.com/Michaelliv/agent-jail",
   "repository": {
@@ -18,21 +18,41 @@
     "security",
     "isolation",
     "agent",
-    "ai"
+    "ai",
+    "seccomp",
+    "network"
   ],
-  "main": "index.js",
-  "types": "index.d.ts",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "bun": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./src/testing.ts",
+      "bun": "./src/testing.ts",
+      "default": "./dist/testing.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "agent-jail": "bin/agent-jail.js"
   },
   "files": [
-    "index.js",
-    "index.d.ts",
+    "dist",
+    "src",
     "bin/agent-jail.js",
     "README.md"
   ],
+  "scripts": {
+    "build": "bun build ./src/index.ts ./src/testing.ts --target=node --format=esm --outdir=dist",
+    "test": "bun test test/"
+  },
   "engines": {
-    "node": ">=16"
+    "node": ">=18"
   },
   "os": [
     "linux",

@@ -133,6 +133,14 @@ jobs:
             (cd "$pkg" && npm publish --access public --provenance)
           done
 
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Build the TypeScript API
+        run: cd npm/agent-jail && bun run build
+
       - name: Publish main package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

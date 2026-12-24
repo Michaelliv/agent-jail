@@ -1,0 +1,309 @@
+//! The policy JSON read from `--policy-fd`: the same shape as the TypeScript
+//! `JailPolicy` (npm/agent-jail/src/index.ts). Parsing is strict: unknown
+//! keys, wrong types, relative paths and out-of-range numbers are errors,
+//! so a typo in a caller's policy never silently weakens it.
+//!
+//! Example:
+//!   {"files":{"readOnly":["/usr"],"readWrite":["/work"],"listOnly":["/"]},
+//!    "network":{"mode":"endpoints","endpoint":{"tcp":{"host":"127.0.0.1","port":8080}},
+//!               "redirect":true,"dns":"synthetic"},
+//!    "identity":{"uid":1001,"gid":1001},"require":"all"}
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+
+pub const TcpEndpoint = struct {
+    /// "127.0.0.1" or "::1".
+    host: []const u8,
+    port: u16,
+
+    pub fn isIpv6(self: TcpEndpoint) bool {
+        return std.mem.eql(u8, self.host, "::1");
+    }
+};
+
+pub const Endpoint = union(enum) {
+    tcp: TcpEndpoint,
+    unix: []const u8,
+};
+
+pub const Dns = enum { synthetic, refuse };
+
+pub const Endpoints = struct {
+    endpoint: Endpoint,
+    unix_sockets: []const []const u8 = &.{},
+    redirect: bool,
+    dns: Dns,
+    allow_loopback_listen: bool = false,
+};
+
+pub const Network = union(enum) {
+    open,
+    none,
+    endpoints: Endpoints,
+
+    pub fn limited(self: Network) bool {
+        return self != .open;
+    }
+};
+
+pub const Identity = struct { uid: u32, gid: u32 };
+
+pub const Require = enum { all, best_effort };
+
+pub const Policy = struct {
+    read_only: []const []const u8 = &.{},
+    read_write: []const []const u8 = &.{},
+    list_only: []const []const u8 = &.{},
+    hidden: []const []const u8 = &.{},
+    network: Network = .open,
+    identity: ?Identity = null,
+    require: Require = .all,
+
+    pub fn hasFileRules(self: Policy) bool {
+        return self.read_only.len > 0 or self.read_write.len > 0 or
+            self.list_only.len > 0 or self.hidden.len > 0;
+    }
+};
+
+pub const Error = error{ InvalidPolicy, OutOfMemory };
+
+/// Why the last `parse` failed, for the launcher's error line.
+pub const Diagnostic = struct {
+    /// The key that failed, e.g. "policy.network.endpoint.tcp.port"; empty when the whole document failed.
+    field: []const u8 = "",
+    message: []const u8 = "",
+};
+
+pub fn parse(arena: Allocator, bytes: []const u8, diag: *Diagnostic) Error!Policy {
+    const root = std.json.parseFromSliceLeaky(Value, arena, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fail(diag, "policy is not valid JSON"),
+    };
+    const obj = try expectObject(root, "policy", diag);
+    try onlyKeys(obj, &.{ "files", "network", "identity", "require" }, "policy", diag);
+
+    var out: Policy = .{};
+
+    const files = try expectObject(obj.get("files") orelse return fail(diag, "policy.files is required"), "policy.files", diag);
+    try onlyKeys(files, &.{ "readOnly", "readWrite", "listOnly", "hidden" }, "policy.files", diag);
+    out.read_only = try pathList(arena, files.get("readOnly") orelse return fail(diag, "policy.files.readOnly is required"), "policy.files.readOnly", diag);
+    out.read_write = try pathList(arena, files.get("readWrite") orelse return fail(diag, "policy.files.readWrite is required"), "policy.files.readWrite", diag);
+    if (files.get("listOnly")) |v| out.list_only = try pathList(arena, v, "policy.files.listOnly", diag);
+    if (files.get("hidden")) |v| out.hidden = try pathList(arena, v, "policy.files.hidden", diag);
+
+    out.network = try parseNetwork(arena, obj.get("network") orelse return fail(diag, "policy.network is required"), diag);
+
+    if (obj.get("identity")) |v| {
+        const id = try expectObject(v, "policy.identity", diag);
+        try onlyKeys(id, &.{ "uid", "gid" }, "policy.identity", diag);
+        out.identity = .{
+            .uid = try expectU32(id.get("uid") orelse return fail(diag, "policy.identity.uid is required"), "policy.identity.uid", diag),
+            .gid = try expectU32(id.get("gid") orelse return fail(diag, "policy.identity.gid is required"), "policy.identity.gid", diag),
+        };
+    }
+
+    const require = try expectString(obj.get("require") orelse return fail(diag, "policy.require is required"), "policy.require", diag);
+    if (std.mem.eql(u8, require, "all")) {
+        out.require = .all;
+    } else if (std.mem.eql(u8, require, "best-effort")) {
+        out.require = .best_effort;
+    } else return fail(diag, "policy.require must be \"all\" or \"best-effort\"");
+
+    return out;
+}
+
+fn parseNetwork(arena: Allocator, v: Value, diag: *Diagnostic) Error!Network {
+    const obj = try expectObject(v, "policy.network", diag);
+    const mode = try expectString(obj.get("mode") orelse return fail(diag, "policy.network.mode is required"), "policy.network.mode", diag);
+    if (std.mem.eql(u8, mode, "open")) {
+        try onlyKeys(obj, &.{"mode"}, "policy.network", diag);
+        return .open;
+    }
+    if (std.mem.eql(u8, mode, "none")) {
+        try onlyKeys(obj, &.{"mode"}, "policy.network", diag);
+        return .none;
+    }
+    if (!std.mem.eql(u8, mode, "endpoints")) return fail(diag, "policy.network.mode must be \"open\", \"none\" or \"endpoints\"");
+
+    try onlyKeys(obj, &.{ "mode", "endpoint", "unixSockets", "redirect", "dns", "allowLoopbackListen" }, "policy.network", diag);
+    var e: Endpoints = .{
+        .endpoint = try parseEndpoint(obj.get("endpoint") orelse return fail(diag, "policy.network.endpoint is required"), diag),
+        .redirect = try expectBool(obj.get("redirect") orelse return fail(diag, "policy.network.redirect is required"), "policy.network.redirect", diag),
+        .dns = undefined,
+    };
+    const dns = try expectString(obj.get("dns") orelse return fail(diag, "policy.network.dns is required"), "policy.network.dns", diag);
+    if (std.mem.eql(u8, dns, "synthetic")) {
+        e.dns = .synthetic;
+    } else if (std.mem.eql(u8, dns, "refuse")) {
+        e.dns = .refuse;
+    } else return fail(diag, "policy.network.dns must be \"synthetic\" or \"refuse\"");
+    if (obj.get("unixSockets")) |u| e.unix_sockets = try pathList(arena, u, "policy.network.unixSockets", diag);
+    if (obj.get("allowLoopbackListen")) |b| e.allow_loopback_listen = try expectBool(b, "policy.network.allowLoopbackListen", diag);
+    return .{ .endpoints = e };
+}
+
+fn parseEndpoint(v: Value, diag: *Diagnostic) Error!Endpoint {
+    const obj = try expectObject(v, "policy.network.endpoint", diag);
+    if (obj.count() != 1) return fail(diag, "policy.network.endpoint must have exactly one of \"tcp\" or \"unix\"");
+    if (obj.get("unix")) |u| {
+        const path = try expectString(u, "policy.network.endpoint.unix", diag);
+        if (!isAbsolute(path)) return fail(diag, "policy.network.endpoint.unix must be an absolute path");
+        if (path.len >= 108) return fail(diag, "policy.network.endpoint.unix is longer than a Unix socket path may be");
+        return .{ .unix = path };
+    }
+    const tcp = try expectObject(obj.get("tcp") orelse return fail(diag, "policy.network.endpoint must have exactly one of \"tcp\" or \"unix\""), "policy.network.endpoint.tcp", diag);
+    try onlyKeys(tcp, &.{ "host", "port" }, "policy.network.endpoint.tcp", diag);
+    const host = try expectString(tcp.get("host") orelse return fail(diag, "policy.network.endpoint.tcp.host is required"), "policy.network.endpoint.tcp.host", diag);
+    if (!std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "::1"))
+        return fail(diag, "policy.network.endpoint.tcp.host must be \"127.0.0.1\" or \"::1\"");
+    const port = try expectU32(tcp.get("port") orelse return fail(diag, "policy.network.endpoint.tcp.port is required"), "policy.network.endpoint.tcp.port", diag);
+    if (port == 0 or port > 65535) return fail(diag, "policy.network.endpoint.tcp.port must be 1-65535");
+    return .{ .tcp = .{ .host = host, .port = @intCast(port) } };
+}
+
+fn fail(diag: *Diagnostic, message: []const u8) Error {
+    diag.field = "";
+    diag.message = message;
+    return error.InvalidPolicy;
+}
+
+fn failAt(diag: *Diagnostic, field: []const u8, message: []const u8) Error {
+    diag.field = field;
+    diag.message = message;
+    return error.InvalidPolicy;
+}
+
+fn expectObject(v: Value, what: []const u8, diag: *Diagnostic) Error!std.json.ObjectMap {
+    return switch (v) {
+        .object => |o| o,
+        else => failAt(diag, what, "expected a JSON object"),
+    };
+}
+
+fn expectString(v: Value, what: []const u8, diag: *Diagnostic) Error![]const u8 {
+    return switch (v) {
+        .string => |s| s,
+        else => failAt(diag, what, "expected a JSON string"),
+    };
+}
+
+fn expectBool(v: Value, what: []const u8, diag: *Diagnostic) Error!bool {
+    return switch (v) {
+        .bool => |b| b,
+        else => failAt(diag, what, "expected true or false"),
+    };
+}
+
+fn expectU32(v: Value, what: []const u8, diag: *Diagnostic) Error!u32 {
+    return switch (v) {
+        .integer => |i| if (i < 0 or i > std.math.maxInt(u32)) failAt(diag, what, "number out of range") else @intCast(i),
+        else => failAt(diag, what, "expected an integer"),
+    };
+}
+
+fn pathList(arena: Allocator, v: Value, what: []const u8, diag: *Diagnostic) Error![]const []const u8 {
+    const arr = switch (v) {
+        .array => |a| a,
+        else => return failAt(diag, what, "expected an array of absolute paths"),
+    };
+    const out = try arena.alloc([]const u8, arr.items.len);
+    for (arr.items, 0..) |item, i| {
+        const s = switch (item) {
+            .string => |s| s,
+            else => return failAt(diag, what, "expected an array of absolute paths"),
+        };
+        if (!isAbsolute(s)) return failAt(diag, what, "every path must be absolute");
+        if (std.mem.indexOfScalar(u8, s, 0) != null) return failAt(diag, what, "a path contains a NUL byte");
+        out[i] = s;
+    }
+    return out;
+}
+
+fn onlyKeys(obj: std.json.ObjectMap, allowed: []const []const u8, what: []const u8, diag: *Diagnostic) Error!void {
+    var it = obj.iterator();
+    outer: while (it.next()) |entry| {
+        for (allowed) |k| if (std.mem.eql(u8, k, entry.key_ptr.*)) continue :outer;
+        _ = what;
+        diag.message = "unknown key";
+        diag.field = entry.key_ptr.*;
+        return error.InvalidPolicy;
+    }
+}
+
+fn isAbsolute(p: []const u8) bool {
+    return p.len > 0 and p[0] == '/';
+}
+
+// ── tests ────────────────────────────────────────────────────────────
+
+fn parseForTest(arena: Allocator, json: []const u8) Error!Policy {
+    var diag: Diagnostic = .{};
+    return parse(arena, json, &diag);
+}
+
+test "a full endpoints policy parses" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const p = try parseForTest(arena_state.allocator(),
+        \\{"files":{"readOnly":["/usr"],"readWrite":["/work"],"listOnly":["/"],"hidden":["/data"]},
+        \\ "network":{"mode":"endpoints","endpoint":{"tcp":{"host":"127.0.0.1","port":8080}},
+        \\            "unixSockets":["/run/a.sock"],"redirect":true,"dns":"synthetic","allowLoopbackListen":true},
+        \\ "identity":{"uid":1001,"gid":1002},"require":"best-effort"}
+    );
+    try std.testing.expectEqualStrings("/usr", p.read_only[0]);
+    try std.testing.expectEqualStrings("/work", p.read_write[0]);
+    try std.testing.expectEqualStrings("/", p.list_only[0]);
+    try std.testing.expectEqualStrings("/data", p.hidden[0]);
+    try std.testing.expectEqual(@as(u32, 1001), p.identity.?.uid);
+    try std.testing.expectEqual(@as(u32, 1002), p.identity.?.gid);
+    try std.testing.expectEqual(Require.best_effort, p.require);
+    const e = p.network.endpoints;
+    try std.testing.expectEqual(@as(u16, 8080), e.endpoint.tcp.port);
+    try std.testing.expect(e.redirect);
+    try std.testing.expect(e.allow_loopback_listen);
+    try std.testing.expectEqual(Dns.synthetic, e.dns);
+    try std.testing.expectEqualStrings("/run/a.sock", e.unix_sockets[0]);
+}
+
+test "open and none policies parse; unix endpoint parses" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const open = try parseForTest(a, "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"open\"},\"require\":\"all\"}");
+    try std.testing.expect(open.network == .open);
+    try std.testing.expect(open.identity == null);
+    const none = try parseForTest(a, "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"none\"},\"require\":\"all\"}");
+    try std.testing.expect(none.network == .none);
+    const unix = try parseForTest(a,
+        \\{"files":{"readOnly":[],"readWrite":[]},"network":{"mode":"endpoints","endpoint":{"unix":"/run/e.sock"},"redirect":false,"dns":"refuse"},"require":"all"}
+    );
+    try std.testing.expectEqualStrings("/run/e.sock", unix.network.endpoints.endpoint.unix);
+    try std.testing.expectEqual(Dns.refuse, unix.network.endpoints.dns);
+}
+
+test "malformed policies are rejected" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bad = [_][]const u8{
+        "not json",
+        "[]",
+        "{}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"open\"}}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"open\"},\"require\":\"some\"}",
+        "{\"files\":{\"readOnly\":[\"relative\"],\"readWrite\":[]},\"network\":{\"mode\":\"open\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[],\"typo\":[]},\"network\":{\"mode\":\"open\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"open\",\"redirect\":true},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"closed\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"endpoints\",\"endpoint\":{\"tcp\":{\"host\":\"10.0.0.1\",\"port\":1}},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"endpoints\",\"endpoint\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":70000}},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"endpoints\",\"endpoint\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":1}},\"redirect\":true},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"endpoints\",\"endpoint\":{\"tcp\":{\"host\":\"127.0.0.1\",\"port\":1},\"unix\":\"/a\"},\"redirect\":true,\"dns\":\"refuse\"},\"require\":\"all\"}",
+        "{\"files\":{\"readOnly\":[],\"readWrite\":[]},\"network\":{\"mode\":\"open\"},\"identity\":{\"uid\":-1,\"gid\":0},\"require\":\"all\"}",
+    };
+    for (bad) |json| {
+        try std.testing.expectError(error.InvalidPolicy, parseForTest(a, json));
+    }
+}
