@@ -112,16 +112,6 @@ signal); with the PID namespace every process of the tree ends with it,
 without it only the command does, and processes it started keep running.
 On macOS a SIGKILL to agent-jail leaves the command running.
 
-### File owners in a user namespace
-
-Inside the user namespace of the PID, mount and network namespace layers
-only the command's own uid exists, so files of root show as owned by
-`nobody`. Programs that check the owner refuse them: where the host has
-files in `/etc/ssh/ssh_config.d` (Fedora, Ubuntu), `ssh` and git over SSH
-stop with "Bad owner or permissions". `ssh -F none`, or
-`GIT_SSH_COMMAND="ssh -F none"` for git, skips the system's settings; `-F`
-with a file of the user's works too.
-
 ### Strict vs. best-effort
 
 By default, agent-jail refuses to run when a requested guarantee can't
@@ -290,6 +280,35 @@ host as `pidfdGetfd: false`, and names the gap in `notEnforced` (so
 
 A process that outlives the launcher (only possible after a SIGKILL to the
 launcher on a host without the PID namespace) can no longer connect.
+
+## Known issues
+
+### Intel containers on Apple-chip Macs
+
+An Intel (`linux/amd64`) container on an Apple-chip Mac runs through a
+translator that does not pass on the system calls agent-jail needs (seen with
+OrbStack: no Landlock, no seccomp user notification). Neither file nor network
+limits are enforced there. By default agent-jail refuses to start when
+`--ro`, `--system-ro`, a network limit or a policy asks for them; with
+`--best-effort` it warns and runs the command **without protection**. Use the
+`linux/arm64` image, or a real Intel machine.
+
+### Network limits in a default Docker container
+
+Docker's default profile refuses `pidfd_getfd`, so `--network none`, and
+`proxy` without `--allow-loopback-listen`, refuse to start. Add
+`--cap-add SYS_PTRACE` to the container, or accept the gap with
+`--best-effort` (see "How the network limit is enforced").
+
+### File owners in a user namespace
+
+Inside the user namespace of the PID, mount and network namespace layers
+only the command's own uid exists, so files of root show as owned by
+`nobody`. Programs that check the owner refuse them: where the host has
+files in `/etc/ssh/ssh_config.d` (Fedora, Ubuntu), `ssh` and git over SSH
+stop with "Bad owner or permissions". `ssh -F none`, or
+`GIT_SSH_COMMAND="ssh -F none"` for git, skips the system's settings; `-F`
+with a file of the user's works too.
 
 ## What it doesn't do
 
