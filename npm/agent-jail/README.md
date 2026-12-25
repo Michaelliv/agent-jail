@@ -108,12 +108,6 @@ Docker container) processes the command started keep running. On macOS
 the launcher kills the command's process group when the command exits,
 and a SIGKILL to the launcher leaves the command running.
 
-### File owners in a user namespace
-
-Inside a Linux user namespace files of root show as owned by `nobody`, so
-`ssh` refuses files in `/etc/ssh/ssh_config.d` ("Bad owner or
-permissions"). Use `ssh -F none`, or `GIT_SSH_COMMAND="ssh -F none"` for git.
-
 ## Probe and report
 
 ```ts
@@ -214,6 +208,30 @@ npx agent-jail --system-ro --rw /tmp/work --list / \
   --network proxy --proxy 127.0.0.1:8080 --redirect --dns synthetic -- curl http://example.com/
 npx agent-jail --probe --network none   # which mechanism enforces each limit here
 ```
+
+## Known issues
+
+### Intel containers on Apple-chip Macs
+
+An Intel (`linux/amd64`) container on an Apple-chip Mac runs through a
+translator that does not pass on the system calls agent-jail needs (seen with
+OrbStack: no Landlock, no seccomp user notification). Neither file nor network
+limits are enforced there. With `require: "all"`, `spawn` rejects such a
+policy; with `"best-effort"` the launcher warns and runs the command
+**without protection**. Use the `linux/arm64` image, or a real Intel machine.
+
+### Network limits in a default Docker container
+
+Docker's default profile refuses `pidfd_getfd`, so network mode
+`none`, and `proxy` without `allowLoopbackListen`, are refused under
+`require: "all"`. Add `--cap-add SYS_PTRACE` to the container, or accept the
+gap with `"best-effort"`.
+
+### File owners in a user namespace
+
+Inside a Linux user namespace files of root show as owned by `nobody`, so
+`ssh` refuses files in `/etc/ssh/ssh_config.d` ("Bad owner or
+permissions"). Use `ssh -F none`, or `GIT_SSH_COMMAND="ssh -F none"` for git.
 
 ## License
 
