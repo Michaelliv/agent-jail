@@ -254,7 +254,8 @@ describe.skipIf(!linux)("network", () => {
     await new Promise<void>((r) => other.listen(path, () => r()));
     try {
       const listed = join(work, "listed.sock");
-      const allowed = createServer((s) => s.end("hi"));
+      // The client may leave before the greeting is written.
+      const allowed = createServer((s) => s.on("error", () => {}).end("hi"));
       await new Promise<void>((r) => allowed.listen(listed, () => r()));
       chmodSync(listed, 0o777);
       chmodSync(path, 0o777);
@@ -626,6 +627,7 @@ describe.skipIf(!linux)("capabilities", () => {
     registryPort = (registry.address() as { port: number }).port;
 
     ssh = createServer((s) => {
+      s.on("error", () => {});
       s.write("SSH-2.0-agent-jail-test\r\n");
       s.on("data", (d) => (sshSaw += d.toString()));
       setTimeout(() => s.destroy(), 500);
