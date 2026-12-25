@@ -112,6 +112,14 @@ signal); with the PID namespace every process of the tree ends with it,
 without it only the command does, and processes it started keep running.
 On macOS a SIGKILL to agent-jail leaves the command running.
 
+Inside the user namespace of the PID, mount and network namespace layers
+only the command's own uid exists, so files of root show as owned by
+`nobody`. Programs that check the owner refuse them: where the host has
+files in `/etc/ssh/ssh_config.d` (Fedora, Ubuntu), `ssh` and git over SSH
+stop with "Bad owner or permissions". `ssh -F none`, or
+`GIT_SSH_COMMAND="ssh -F none"` for git, skips the system's settings; `-F`
+with a file of the user's works too.
+
 ### Strict vs. best-effort
 
 By default, agent-jail refuses to run when a requested guarantee can't

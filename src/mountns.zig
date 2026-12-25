@@ -509,8 +509,23 @@ test "normalize drops trailing slashes" {
     try std.testing.expectEqualStrings("/", normalize("/"));
 }
 
+/// True when this host lets a child enter the namespaces the tests need;
+/// Ubuntu's default AppArmor setting, for one, refuses them.
+fn canEnter() bool {
+    if (builtin.os.tag != .linux) return false;
+    const fork_rc: isize = @bitCast(linux.fork());
+    if (fork_rc < 0) return false;
+    if (fork_rc == 0) {
+        enter(null) catch linux.exit_group(1);
+        linux.exit_group(0);
+    }
+    var status: u32 = 0;
+    while (linux.errno(linux.waitpid(@intCast(fork_rc), &status, 0)) == .INTR) {}
+    return status == 0;
+}
+
 test "a child gets a root with only the granted paths" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!canEnter()) return error.SkipZigTest;
     try std.testing.expect(probe());
 }
 
@@ -587,7 +602,7 @@ const TestTree = struct {
 };
 
 test "grants inside hidden directories stay reachable, the rest of them and a hidden grant do not" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!canEnter()) return error.SkipZigTest;
     var t: TestTree = .{};
     defer t.remove();
     try t.create();
@@ -600,7 +615,7 @@ test "grants inside hidden directories stay reachable, the rest of them and a hi
 }
 
 test "under a grant of / grants inside hidden directories stay reachable, the rest of them and a hidden grant do not" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!canEnter()) return error.SkipZigTest;
     var t: TestTree = .{};
     defer t.remove();
     try t.create();

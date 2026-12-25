@@ -728,14 +728,15 @@ describe.skipIf(!linux)("capabilities", () => {
     expect(tarballClients.some((ua) => ua.startsWith("Bun/"))).toBe(true);
   }, 90_000);
 
+  // -F none: inside a user namespace ssh refuses the files of /etc/ssh/ssh_config.d (README, known limits).
   test.skipIf(!has("ssh"))("ssh reaches an SSH server through the proxy", async () => {
     sshSaw = "";
-    await run(`ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p ${sshPort} git@ssh.test true`);
+    await run(`ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p ${sshPort} git@ssh.test true`);
     expect(sshSaw).toStartWith("SSH-2.0-");
   }, 30_000);
 
   test.skipIf(!sshdBin || !has("ssh") || !has("git"))("ssh and git clone over SSH through the proxy", async () => {
-    const opts = `-i ${join(work, "id")} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5`;
+    const opts = `-F none -i ${join(work, "id")} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5`;
     const dest = join(work, "clone-ssh");
     const r = await run(
       `ssh ${opts} -p ${sshdPort} git@ssh.test echo hello 2>/dev/null; ` +
