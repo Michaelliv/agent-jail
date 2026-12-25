@@ -28,6 +28,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const Identity = @import("policy.zig").Identity;
+const reap = @import("reap.zig");
 const userns = @import("userns.zig");
 
 pub const Error = error{
@@ -52,7 +53,7 @@ pub fn probe(identity: ?Identity) bool {
     const fork_rc: isize = @bitCast(linux.fork());
     if (fork_rc < 0) return false;
     if (fork_rc == 0) linux.exit_group(probeChild(identity));
-    return waitClean(@intCast(fork_rc));
+    return reap.child(@intCast(fork_rc)) == 0;
 }
 
 fn probeChild(identity: ?Identity) u8 {
@@ -64,20 +65,7 @@ fn probeChild(identity: ?Identity) u8 {
         mountProc() catch linux.exit_group(1);
         linux.exit_group(0);
     }
-    return if (waitClean(@intCast(fork_rc))) 0 else 3;
-}
-
-fn waitClean(pid: i32) bool {
-    var status: u32 = 0;
-    while (true) {
-        const rc = linux.waitpid(pid, &status, 0);
-        if (errnoFrom(rc)) |e| {
-            if (e == .INTR) continue;
-            return false;
-        }
-        break;
-    }
-    return status == 0;
+    return if (reap.child(@intCast(fork_rc)) == 0) 0 else 3;
 }
 
 /// Enter a fresh user + mount + PID namespace and make every mount private.
@@ -100,7 +88,7 @@ pub fn enter(identity: ?Identity) Error!void {
     // Private mounts keep the /proc mount of `mountProc` out of the host's
     // mount namespace on systems where / is mounted shared.
     const slash: [*:0]const u8 = "/";
-    if (errnoFrom(linux.mount(null, slash, null, linux.MS.REC | linux.MS.PRIVATE, 0)) != null)
+    if (linux.errno(linux.mount(null, slash, null, linux.MS.REC | linux.MS.PRIVATE, 0)) != .SUCCESS)
         return error.ProcMountFailed;
 }
 
@@ -112,29 +100,5 @@ pub fn mountProc() Error!void {
     const proc_str: [*:0]const u8 = "proc";
     const proc_path: [*:0]const u8 = "/proc";
     const rc = linux.mount(proc_str, proc_path, proc_str, linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC, 0);
-    if (errnoFrom(rc) != null) return error.ProcMountFailed;
-}
-
-// ── Helpers ─────────────────────────────────────────────────────────
-
-/// Decode a Linux raw-syscall return into an errno when negative, else
-/// null. Linux returns -errno encoded as a large unsigned value; the
-/// idiom is to cast to isize and check the sign.
-fn errnoFrom(rc: usize) ?std.c.E {
-    const sig: isize = @bitCast(rc);
-    if (sig >= 0) return null;
-    return @enumFromInt(@as(u16, @intCast(-sig)));
-}
-
-// ── Tests ───────────────────────────────────────────────────────────
-
-test "errnoFrom decodes negative as errno, non-negative as null" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    // 0 → success → null
-    try std.testing.expect(errnoFrom(0) == null);
-    // small positive (e.g. an fd) → success → null
-    try std.testing.expect(errnoFrom(5) == null);
-    // -EPERM (encoded as ~0 - 0 wraparound) → errno
-    const neg_perm: usize = @bitCast(@as(isize, -1));
-    try std.testing.expect(errnoFrom(neg_perm) != null);
+    if (linux.errno(rc) != .SUCCESS) return error.ProcMountFailed;
 }

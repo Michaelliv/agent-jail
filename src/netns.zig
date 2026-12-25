@@ -25,6 +25,7 @@ const netaddr = @import("netaddr.zig");
 const dns = @import("dns.zig");
 const proxyv2 = @import("proxyv2.zig");
 const policy = @import("policy.zig");
+const reap = @import("reap.zig");
 const userns = @import("userns.zig");
 const handler = @import("handler.zig");
 
@@ -38,15 +39,7 @@ pub fn probe() ProbeResult {
     const fork_rc: isize = @bitCast(linux.fork());
     if (fork_rc < 0) return .{};
     if (fork_rc == 0) linux.exit_group(probeChild());
-    var status: u32 = 0;
-    while (true) {
-        const rc = linux.waitpid(@intCast(fork_rc), &status, 0);
-        if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) != .SUCCESS) return .{};
-        break;
-    }
-    if (status & 0x7f != 0) return .{};
-    const bits = (status >> 8) & 0xff;
+    const bits = reap.exitCode(reap.child(@intCast(fork_rc)) orelse return .{}) orelse return .{};
     return .{ .namespaces = bits & 1 != 0, .redirect = bits & 2 != 0 };
 }
 
@@ -534,7 +527,7 @@ pub const Relay = struct {
     /// Serve until the child `child` exits; returns its wait status.
     pub fn run(self: *Relay, child: i32) u32 {
         const max_fds = max_listeners + max_pairs * 4 + handler.max_dns_conns;
-        const pfds = self.gpa.alloc(linux.pollfd, max_fds + 1) catch return waitBlocking(child);
+        const pfds = self.gpa.alloc(linux.pollfd, max_fds + 1) catch return reap.child(child) orelse 0;
         defer self.gpa.free(pfds);
         const children = handler.watchChildren();
         while (true) {
@@ -761,15 +754,6 @@ fn peerIp(fd: i32) ?netaddr.Ip {
         .ip => |ip| ip,
         else => null,
     };
-}
-
-fn waitBlocking(child: i32) u32 {
-    var status: u32 = 0;
-    while (true) {
-        const rc = linux.waitpid(child, &status, 0);
-        if (linux.errno(rc) == .INTR) continue;
-        return status;
-    }
 }
 
 test "netlink message builder pads attributes and closes nests" {

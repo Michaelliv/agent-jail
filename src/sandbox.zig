@@ -30,11 +30,13 @@ const handler = @import("handler.zig");
 const policy = @import("policy.zig");
 const netns = @import("netns.zig");
 const mountns = @import("mountns.zig");
+const userns = @import("userns.zig");
 
-pub const Ids = struct {
-    uid: u32,
-    gid: u32,
-};
+/// The ids `--uid` and `--gid` ask for (gid defaults to uid), null without `--uid`.
+pub fn identityOf(args: Args.Parsed) ?policy.Identity {
+    const uid = args.uid orelse return null;
+    return .{ .uid = uid, .gid = args.gid orelse uid };
+}
 
 pub const Error = error{
     AccessDenied,
@@ -96,16 +98,16 @@ pub const Plan = struct {
 /// `--rw /dev`, and they'd be wrong on shared dirs the caller passed in.
 /// Hide chmods tolerate AccessDenied for the same reason; the canonical
 /// `--hide /etc` shouldn't refuse to run.
-pub fn applyPermissions(args: Args.Parsed, ids: Ids) Error!void {
+pub fn applyPermissions(args: Args.Parsed) Error!void {
     // chown(2) requires root even to set a file to its current owner, so
     // skip it entirely when we aren't switching uid.
-    const switching_uid = args.uid != null;
+    const identity = identityOf(args);
 
     const caller_uid: u32 = c.getuid();
     const caller_gid: u32 = c.getgid();
 
     for (args.hide) |path| {
-        if (switching_uid) try chownIfExists(path, caller_uid, caller_gid);
+        if (identity != null) try chownIfExists(path, caller_uid, caller_gid);
         // Always try chmod — even without uid switching, locking a
         // caller-owned path to 0700 hides it from other host users.
         // Tolerate AccessDenied (path isn't ours; nothing to do without
@@ -125,13 +127,13 @@ pub fn applyPermissions(args: Args.Parsed, ids: Ids) Error!void {
         if (try isSymlink(path)) return error.AccessDenied;
         // Handing a shared path to one sandbox uid at 0700 takes it away
         // from every other uid, and from every process already running.
-        const hand_over = switching_uid and !(try isWorldWritable(path));
-        if (hand_over) try chown(path, ids.uid, ids.gid);
+        const new_owner = if (identity == null or try isWorldWritable(path)) null else identity;
+        if (new_owner) |id| try chown(path, id.uid, id.gid);
         // Lock down to 0700 what the sandbox uid now owns, or what this
         // call created. Without a uid switch a pre-existing path stays as
         // it is: it may be root-owned (--rw /dev), where chmod would fail,
         // or shared with other tools, where it would be wrong.
-        if (hand_over or created) try chmod(path, 0o700);
+        if (new_owner != null or created) try chmod(path, 0o700);
     }
 
     // ro paths must already exist; missing is fatal unless --best-effort.
@@ -185,8 +187,7 @@ pub fn pickBackend(args: Args.Parsed) Backend {
 /// double-fork flow on hosts where the namespace setup is half-broken (some
 /// CI runners, restricted containers).
 pub fn pickPlan(args: Args.Parsed) Plan {
-    const identity: ?policy.Identity = if (args.uid) |uid| .{ .uid = uid, .gid = args.gid orelse uid } else null;
-    return .{ .backend = pickBackend(args), .pid_isolation = wantsSandbox(args) and pidns.probe(identity) };
+    return .{ .backend = pickBackend(args), .pid_isolation = wantsSandbox(args) and pidns.probe(identityOf(args)) };
 }
 
 /// The plan of a policy (`--policy-fd` or the network and require flags),
@@ -225,7 +226,7 @@ fn wantsSandbox(args: Args.Parsed) bool {
 ///
 /// Not safe to call from multiple threads: signal forwarding uses a
 /// process-global slot.
-pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: Plan, report: probe.Report) Error!u8 {
+pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, plan: Plan, report: probe.Report) Error!u8 {
     var extra: ChildExtra = .{};
     var ports_buf: [1]u16 = undefined;
     const use_handler = builtin.os.tag == .linux and report.network == .@"seccomp-handler";
@@ -268,7 +269,7 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     // namespaces the PID or network namespace layer creates, or enters its own.
     extra.hide_files = builtin.os.tag == .linux and report.files == .@"mount-namespace";
     extra.in_mount_namespace = plan.pid_isolation or use_namespace;
-    if (args.uid != null) extra.identity = .{ .uid = ids.uid, .gid = ids.gid };
+    extra.identity = identityOf(args);
     extra.unix_sockets = try reachableSockets(arena, args.network);
 
     // Build argv. For sandbox-exec, prepend ["sandbox-exec", "-p", profile]
@@ -305,10 +306,10 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     if (pid == 0) {
         // ── outer child ────────────────────────────────────────────
         if (plan.pid_isolation) {
-            runIntermediate(args, ids, cwdz, argvz, &extra, parent_pid);
+            runIntermediate(args, cwdz, argvz, &extra, parent_pid);
         } else {
             extra.parent_pid = parent_pid;
-            childSetup(args, ids, cwdz, &extra);
+            childSetup(args, cwdz, &extra);
             _ = c.execvp(argvz[0].?, argvz.ptr);
             writeStderr("agent-jail: exec failed\n");
             c.exit(127);
@@ -321,23 +322,21 @@ pub fn spawnAndWait(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, plan: P
     _ = c.setpgid(pid, pid);
     signal_forward.install(-pid);
     defer signal_forward.uninstall();
-    const status = try waitChild(gpa, args, ids, pid, report.network, net, ctl);
+    const status = try waitChild(gpa, extra.identity, pid, report.network, net, ctl);
     endDescendants(pid);
-    if (wifexited(status)) return @intCast(wexitstatus(status));
-    if (wifsignaled(status)) return 128 + @as(u8, @intCast(wtermsig(status) & 0x7f));
-    return 1;
+    return commandStatus(status);
 }
 
 /// Run the seccomp handler, the relay or a plain wait until the child `pid`
 /// exits; returns its wait status. Other children (orphans reparented to
 /// this subreaper) are reaped on the way.
-fn waitChild(gpa: std.mem.Allocator, args: Args.Parsed, ids: Ids, pid: std.c.pid_t, mechanism: probe.NetworkMechanism, net: handler.Config, ctl: [2]i32) Error!c_int {
+fn waitChild(gpa: std.mem.Allocator, identity: ?policy.Identity, pid: std.c.pid_t, mechanism: probe.NetworkMechanism, net: handler.Config, ctl: [2]i32) Error!c_int {
     if (builtin.os.tag == .linux and mechanism == .@"seccomp-handler") {
         _ = std.os.linux.close(ctl[1]);
         const listener = recvFd(ctl[0]);
         _ = std.os.linux.close(ctl[0]);
         if (listener >= 0) {
-            becomeHandlerIdentity(args, ids);
+            becomeHandlerIdentity(identity);
             var h = handler.Handler.init(gpa, listener, net);
             defer h.deinit();
             return @bitCast(h.run(pid));
@@ -480,18 +479,16 @@ fn buildSandboxExecArgv(arena: std.mem.Allocator, args: Args.Parsed) Error![]con
 /// probe should have caught any environment that can't deliver it.
 fn runIntermediate(
     args: Args.Parsed,
-    ids: Ids,
     cwdz: ?[*:0]const u8,
     argvz: []?[*:0]const u8,
     extra: *const ChildExtra,
     parent_pid: std.c.pid_t,
 ) noreturn {
     _ = c.setpgid(0, 0);
-    if (args.uid != null and c.getuid() == 0) switchIdentity(ids);
+    userns.becomeIdentity(extra.identity) catch |err| identityFailed(err);
     // After the switch: a uid change clears the parent-death signal.
     dieWithParent(parent_pid);
-    const identity: ?policy.Identity = if (args.uid != null) .{ .uid = ids.uid, .gid = ids.gid } else null;
-    pidns.enter(identity) catch |err| {
+    pidns.enter(extra.identity) catch |err| {
         var msg_buf: [160]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &msg_buf,
@@ -517,7 +514,7 @@ fn runIntermediate(
     }
     if (init_pid == 0) {
         _ = c.close(alive[1]);
-        runInit(args, ids, cwdz, argvz, extra, alive[0]);
+        runInit(args, cwdz, argvz, extra, alive[0]);
     }
     _ = c.close(alive[0]);
 
@@ -532,9 +529,7 @@ fn runIntermediate(
         }
         break;
     }
-    if (wifexited(status)) c.exit(@intCast(wexitstatus(status)));
-    if (wifsignaled(status)) c.exit(@intCast(128 + (wtermsig(status) & 0x7f)));
-    c.exit(1);
+    c.exit(commandStatus(status));
 }
 
 /// PID 1 of the new PID namespace: mounts the namespace's /proc, forks the
@@ -549,7 +544,6 @@ fn runIntermediate(
 /// the forwarded ones, which it hands back to the command's group.
 fn runInit(
     args: Args.Parsed,
-    ids: Ids,
     cwdz: ?[*:0]const u8,
     argvz: []?[*:0]const u8,
     extra: *const ChildExtra,
@@ -577,7 +571,7 @@ fn runInit(
         _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 1, 0, 0, 0);
         signal_forward.uninstall();
         signal_forward.unblock();
-        childSetup(args, ids, cwdz, extra);
+        childSetup(args, cwdz, extra);
         _ = c.execvp(argvz[0].?, argvz.ptr);
         writeStderr("agent-jail: exec failed\n");
         c.exit(127);
@@ -593,10 +587,7 @@ fn runInit(
             if (c.lastErrno() == .INTR) continue;
             c.exit(1);
         }
-        if (rc != cmd) continue;
-        if (wifexited(status)) c.exit(@intCast(wexitstatus(status)));
-        if (wifsignaled(status)) c.exit(@intCast(128 + (wtermsig(status) & 0x7f)));
-        c.exit(1);
+        if (rc == cmd) c.exit(commandStatus(status));
     }
 }
 
@@ -646,10 +637,12 @@ const ChildExtra = struct {
 /// Child-side setup between fork and exec:
 /// 1. chdir (if --cwd) so it runs in the right directory.
 /// 2. setpgid(0, 0) — fresh process group for signal forwarding.
-/// 3. Close every FD >= 3 so nothing leaks from parent into the sandbox.
-/// 4. setgroups(0) — drop supplementary groups (root only; ignored otherwise).
-/// 5. setresgid → setresuid (in that order; once uid drops we can't set gid).
-fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const ChildExtra) void {
+/// 3. Close every FD >= 3 (the control socket moves to 3) so nothing leaks
+///    from the parent into the sandbox.
+/// 4. The network and mount namespace layers, then Landlock, then seccomp.
+/// 5. The uid switch (userns.switchTo).
+/// 6. SIGKILL when the launcher dies, when it is the direct parent.
+fn childSetup(args: Args.Parsed, cwdz: ?[*:0]const u8, extra: *const ChildExtra) void {
     if (cwdz) |p| {
         if (c.chdir(p) != 0) {
             writeStderr("agent-jail: chdir failed\n");
@@ -698,8 +691,8 @@ fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const C
             // The uid switch comes first here, so the user namespace belongs
             // to the identity: the seccomp handler, which runs as that
             // identity, can then read the sandboxed processes' memory.
-            if (args.uid != null) switchIdentity(ids);
-            mountns.enter(null) catch |err| {
+            userns.becomeIdentity(extra.identity) catch |err| identityFailed(err);
+            mountns.enter(extra.identity) catch |err| {
                 var buf: [128]u8 = undefined;
                 writeStderr(std.fmt.bufPrint(&buf, "agent-jail: mount namespace setup failed ({s})\n", .{@errorName(err)}) catch "agent-jail: mount namespace setup failed\n");
                 c.exit(127);
@@ -737,24 +730,18 @@ fn childSetup(args: Args.Parsed, ids: Ids, cwdz: ?[*:0]const u8, extra: *const C
     }
     if (extra.use_vc) appendResOptions("use-vc");
 
-    if (args.uid != null) switchIdentity(ids);
+    if (extra.identity) |id| userns.switchTo(id) catch |err| identityFailed(err);
     // Last: a uid change clears the parent-death signal.
     if (extra.parent_pid != 0) dieWithParent(extra.parent_pid);
 }
 
-/// Drop supplementary groups, then set gid and uid (once uid drops, gid can
-/// no longer be set). Inside a user namespace that already runs as the
-/// identity the calls change nothing.
-fn switchIdentity(ids: Ids) void {
-    _ = c.setgroups(0, null);
-    if (c.setGidAll(ids.gid) != 0) {
-        writeStderr("agent-jail: set gid failed\n");
-        c.exit(127);
-    }
-    if (c.setUidAll(ids.uid) != 0) {
-        writeStderr("agent-jail: set uid failed\n");
-        c.exit(127);
-    }
+/// Exit when the identity cannot be taken: the command never runs as another uid.
+fn identityFailed(err: userns.SwitchError) noreturn {
+    writeStderr(switch (err) {
+        error.SetGid => "agent-jail: set gid failed\n",
+        error.SetUid => "agent-jail: set uid failed\n",
+    });
+    c.exit(127);
 }
 
 /// Apply Landlock if --rw / --ro / --list were given and the host
@@ -880,11 +867,11 @@ fn recvFds(sock: i32, fds: []i32, tags: []u8) usize {
 /// needs their uid and gid as its file-system ids. When started as root it
 /// keeps real and saved ids 0, so those processes cannot signal it, and it
 /// marks itself not dumpable, so they cannot read or trace it.
-fn becomeHandlerIdentity(args: Args.Parsed, ids: Ids) void {
+fn becomeHandlerIdentity(identity: ?policy.Identity) void {
     if (builtin.os.tag != .linux) return;
     const linux = std.os.linux;
-    if (args.uid != null) {
-        if (linux.errno(linux.setresgid(0, ids.gid, 0)) != .SUCCESS or linux.errno(linux.setresuid(0, ids.uid, 0)) != .SUCCESS) {
+    if (identity) |id| {
+        if (linux.errno(linux.setresgid(0, id.gid, 0)) != .SUCCESS or linux.errno(linux.setresuid(0, id.uid, 0)) != .SUCCESS) {
             // Never serve the sandbox with root's file access; the command
             // ends with this process.
             writeStderr("agent-jail: the network handler cannot take the sandbox's identity\n");
@@ -965,6 +952,14 @@ const signal_forward = struct {
 };
 
 // ── wait(2) status decoding ─────────────────────────────────────────
+
+/// The status agent-jail exits with for a command's wait status: its own, or
+/// 128 + the signal that ended it.
+fn commandStatus(s: c_int) u8 {
+    if (wifexited(s)) return @intCast(wexitstatus(s));
+    if (wifsignaled(s)) return 128 + @as(u8, @intCast(wtermsig(s)));
+    return 1;
+}
 
 fn wifexited(s: c_int) bool {
     return (s & 0x7f) == 0;
@@ -1110,27 +1105,8 @@ const c = struct {
     // Identity.
     extern "c" fn getuid() u32;
     extern "c" fn getgid() u32;
-    extern "c" fn setgroups(size: usize, list: ?[*]const u32) c_int;
     extern "c" fn setpgid(pid: std.c.pid_t, pgid: std.c.pid_t) c_int;
     extern "c" fn getppid() std.c.pid_t;
-
-    // setresuid/gid (Linux/FreeBSD) sets real+effective+saved; setreuid/gid
-    // (macOS/BSD) only sets real+effective. Equivalent for a permanent drop.
-    const use_setres = switch (builtin.os.tag) {
-        .linux, .freebsd => true,
-        else => false,
-    };
-    extern "c" fn setresgid(rgid: u32, egid: u32, sgid: u32) c_int;
-    extern "c" fn setresuid(ruid: u32, euid: u32, suid: u32) c_int;
-    extern "c" fn setregid(rgid: u32, egid: u32) c_int;
-    extern "c" fn setreuid(ruid: u32, euid: u32) c_int;
-
-    pub fn setGidAll(gid: u32) c_int {
-        return if (use_setres) setresgid(gid, gid, gid) else setregid(gid, gid);
-    }
-    pub fn setUidAll(uid: u32) c_int {
-        return if (use_setres) setresuid(uid, uid, uid) else setreuid(uid, uid);
-    }
 
     // Filesystem.
     extern "c" fn chown(path: [*:0]const u8, owner: u32, group: u32) c_int;

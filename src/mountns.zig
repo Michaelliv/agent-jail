@@ -32,6 +32,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const policy = @import("policy.zig");
 const paths = @import("paths.zig");
+const reap = @import("reap.zig");
 const userns = @import("userns.zig");
 
 pub const Error = error{ OutOfMemory, PathTooLong, Clone, Tmpfs, Attach, Populate, ReadOnly, PivotRoot, WorkingDirectory };
@@ -55,7 +56,7 @@ pub fn probe(identity: ?policy.Identity) bool {
     if (fork_rc < 0) return false;
     if (fork_rc == 0) {
         userns.becomeIdentity(identity) catch linux.exit_group(1);
-        enter(null) catch linux.exit_group(1);
+        enter(identity) catch linux.exit_group(1);
         // The working directory may lie outside the probe's root.
         _ = linux.chdir("/");
         apply(.{ .read_only = &.{"/proc"} }, null) catch linux.exit_group(2);
@@ -63,14 +64,7 @@ pub fn probe(identity: ?policy.Identity) bool {
         if (fileType(linux.AT.FDCWD, "/usr", true) != null) linux.exit_group(4);
         linux.exit_group(0);
     }
-    var status: u32 = 0;
-    while (true) {
-        const rc = linux.waitpid(@intCast(fork_rc), &status, 0);
-        if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) != .SUCCESS) return false;
-        break;
-    }
-    return status == 0;
+    return reap.child(@intCast(fork_rc)) == 0;
 }
 
 /// Enter new user and mount namespaces (userns.enter) and make every mount
@@ -172,8 +166,7 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
     // 2. The new root: a tmpfs attached over the current root.
     const root = try newTmpfs("0755");
     defer _ = linux.close(root);
-    if (!ok(linux.move_mount(root, "", linux.AT.FDCWD, "/", .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-        return error.Attach;
+    if (!attach(root, linux.AT.FDCWD, "/")) return error.Attach;
 
     // Detached tmpfs holding the empty directory and file mounted over hidden paths.
     var empties: i32 = -1;
@@ -202,8 +195,7 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
                     try mkdirParents(root, rel);
                     try makeMountPoint(root, rel, e.is_dir);
                 }
-                if (!ok(linux.move_mount(e.clone, "", root, rel, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-                    return error.Populate;
+                if (!attach(e.clone, root, rel)) return error.Populate;
                 try mounted.append(arena, e.path);
             },
             .list_only => {
@@ -212,22 +204,7 @@ pub fn apply(g: Grants, cwd: ?[*:0]const u8) Error!void {
                 try makeMountPoint(root, rel, true);
             },
             .hidden => {
-                if (!covered) continue;
-                const ty = fileType(root, rel, true) orelse continue;
-                if (ty == linux.S.IFLNK) continue;
-                if (ty == linux.S.IFDIR) {
-                    try coverHiddenDirectory(arena, entries.items, e.path, root, rel);
-                    continue;
-                }
-                if (empties < 0) empties = try newEmpties();
-                const src: [*:0]const u8 = "file";
-                const rc = linux.syscall3(.open_tree, @intCast(empties), @intFromPtr(src), OPEN_TREE_CLONE | o_cloexec);
-                if (!ok(rc)) return error.Populate;
-                const cover: i32 = @intCast(rc);
-                defer _ = linux.close(cover);
-                try setAttr(cover, MOUNT_ATTR_RDONLY, false);
-                if (!ok(linux.move_mount(cover, "", root, rel, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-                    return error.Populate;
+                if (covered) try coverHidden(arena, entries.items, e.path, root, rel, &empties);
             },
         }
     }
@@ -316,26 +293,10 @@ fn hideInPlace(arena: std.mem.Allocator, entries: []Entry) Error!void {
     for (entries) |e| {
         const z = try arena.dupeZ(u8, e.path);
         switch (e.kind) {
-            .hidden => {
-                const ty = fileType(linux.AT.FDCWD, z, true) orelse continue;
-                if (ty == linux.S.IFLNK) continue;
-                if (ty == linux.S.IFDIR) {
-                    try coverHiddenDirectory(arena, entries, e.path, linux.AT.FDCWD, z);
-                    continue;
-                }
-                if (empties < 0) empties = try newEmpties();
-                const rc = linux.syscall3(.open_tree, @intCast(empties), @intFromPtr("file"), OPEN_TREE_CLONE | o_cloexec);
-                if (!ok(rc)) return error.Populate;
-                const cover: i32 = @intCast(rc);
-                defer _ = linux.close(cover);
-                try setAttr(cover, MOUNT_ATTR_RDONLY, false);
-                if (!ok(linux.move_mount(cover, "", linux.AT.FDCWD, z, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-                    return error.Populate;
-            },
+            .hidden => try coverHidden(arena, entries, e.path, linux.AT.FDCWD, z, &empties),
             .read_only, .read_write, .socket => {
                 if (e.clone < 0) continue;
-                if (!ok(linux.move_mount(e.clone, "", linux.AT.FDCWD, z, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-                    return error.Populate;
+                if (!attach(e.clone, linux.AT.FDCWD, z)) return error.Populate;
             },
             .list_only => {},
         }
@@ -378,6 +339,23 @@ fn insideHidden(entries: []const Entry, path: []const u8) bool {
     return false;
 }
 
+/// Cover the hidden path `hidden` (at `rel` below `root`): a directory with
+/// coverHiddenDirectory, a file with the empty read-only file of `empties`
+/// (newEmpties, made on first use). A missing path or a symbolic link has
+/// nothing to cover.
+fn coverHidden(arena: std.mem.Allocator, entries: []const Entry, hidden: []const u8, root: i32, rel: [:0]const u8, empties: *i32) Error!void {
+    const ty = fileType(root, rel, true) orelse return;
+    if (ty == linux.S.IFLNK) return;
+    if (ty == linux.S.IFDIR) return coverHiddenDirectory(arena, entries, hidden, root, rel);
+    if (empties.* < 0) empties.* = try newEmpties();
+    const rc = linux.syscall3(.open_tree, @intCast(empties.*), @intFromPtr("file"), OPEN_TREE_CLONE | o_cloexec);
+    if (!ok(rc)) return error.Populate;
+    const cover: i32 = @intCast(rc);
+    defer _ = linux.close(cover);
+    try setAttr(cover, MOUNT_ATTR_RDONLY, false);
+    if (!attach(cover, root, rel)) return error.Populate;
+}
+
 /// Mount a read-only tmpfs over the hidden directory `hidden` (at `rel` below
 /// `root`). It holds only the mount points of the grants inside `hidden`
 /// (and their parent directories), so those grants can be mounted on it
@@ -402,8 +380,7 @@ fn coverHiddenDirectory(arena: std.mem.Allocator, entries: []const Entry, hidden
         } else try makeMountPoint(cover, inner, e.kind == .list_only or e.is_dir);
     }
     try setAttr(cover, MOUNT_ATTR_RDONLY, false);
-    if (!ok(linux.move_mount(cover, "", root, rel, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false })))
-        return error.Populate;
+    if (!attach(cover, root, rel)) return error.Populate;
 }
 
 /// A read-only, read-write or socket path with a clone to mount.
@@ -440,6 +417,11 @@ fn newTmpfs(mode: [*:0]const u8) Error!i32 {
     return @intCast(mnt_rc);
 }
 
+/// Attach the detached mount `mnt` at `path` below `dir`, following no link.
+fn attach(mnt: i32, dir: i32, path: [*:0]const u8) bool {
+    return ok(linux.move_mount(mnt, "", dir, path, .{ .F_SYMLINKS = false, .F_AUTOMOUNTS = false, .F_EMPTY_PATH = true, .T_SYMLINKS = false, .T_AUTOMOUNTS = false, .T_EMPTY_PATH = false, .SET_GROUP = false }));
+}
+
 fn setAttr(fd: i32, attr: u64, recursive: bool) Error!void {
     var a: MountAttr = .{ .attr_set = attr };
     const flags: usize = AT_EMPTY_PATH | (if (recursive) AT_RECURSIVE else 0);
@@ -458,8 +440,7 @@ fn fileType(dir: i32, path: [*:0]const u8, nofollow: bool) ?u32 {
 /// True when `path` is one of `mounted` or below one of them.
 fn coveredBy(mounted: []const []const u8, path: []const u8) bool {
     for (mounted) |m| {
-        if (std.mem.eql(u8, m, path)) return true;
-        if (path.len > m.len and std.mem.startsWith(u8, path, m) and path[m.len] == '/') return true;
+        if (std.mem.eql(u8, m, path) or isBelow(path, m)) return true;
     }
     return false;
 }
@@ -521,9 +502,7 @@ fn canEnter() bool {
         enter(null) catch linux.exit_group(1);
         linux.exit_group(0);
     }
-    var status: u32 = 0;
-    while (linux.errno(linux.waitpid(@intCast(fork_rc), &status, 0)) == .INTR) {}
-    return status == 0;
+    return reap.child(@intCast(fork_rc)) == 0;
 }
 
 test "a child gets a root with only the granted paths" {
@@ -597,9 +576,7 @@ const TestTree = struct {
             if (t.exists(9)) linux.exit_group(7);
             linux.exit_group(0);
         }
-        var status: u32 = 0;
-        while (linux.errno(linux.waitpid(@intCast(fork_rc), &status, 0)) == .INTR) {}
-        return status;
+        return reap.child(@intCast(fork_rc)) orelse error.NotReaped;
     }
 };
 

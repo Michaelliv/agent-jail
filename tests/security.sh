@@ -207,6 +207,17 @@ test_uid_drop_actually_isolates() {
   [[ "$out" == "$uid" ]] && ok "policy form: child id -u == $uid" || fail "policy form: got '$out'"
 }
 
+test_gid_alone_keeps_the_mechanism() {
+  if ! is_root; then skip "gid switch test (need root)"; return; fi
+  echo "test: --uid 0 with another gid gets the file mechanism of --uid 0 and that gid"
+  files_with() { "$BIN" --probe --require best-effort --system-ro "$@" | grep -o '"files":"[a-z-]*"'; }
+  want=$(files_with --uid 0 --gid 0)
+  got=$(files_with --uid 0 --gid 5)
+  [[ -n "$got" && "$got" == "$want" ]] && ok "$got" || fail "got '$got', with gid 0 '$want'"
+  out=$("$BIN" --require best-effort --system-ro --uid 0 --gid 5 -- "$ID_BIN" -g 2>/dev/null)
+  [[ "$out" == "5" ]] && ok "child id -g == 5" || fail "got '$out'"
+}
+
 test_uid_drop_keeps_shared_paths() {
   if ! is_root; then skip "shared path test (need root)"; return; fi
   echo "test: --rw on a world-writable path under --uid is a grant, not a handover"
@@ -275,12 +286,8 @@ test_uid_drop_cannot_re_elevate() {
   echo "test: child as unpriv uid cannot setuid back to 0"
   uid=$(pick_unpriv_uid)
   if command -v perl >/dev/null; then
-    out=$("$BIN" --uid "$uid" -- /usr/bin/perl -e 'POSIX::setuid(0); print($> == 0 ? "ELEVATED" : "ok\n");' 2>&1)
-    if [[ "$out" == *"ELEVATED"* ]]; then
-      fail "child re-elevated to root!"
-    else
-      ok "re-elevation blocked"
-    fi
+    out=$("$BIN" --uid "$uid" -- "$(command -v perl)" -MPOSIX=setuid -e 'setuid(0); print($> == 0 ? "ELEVATED" : "ok");' 2>&1)
+    [[ "$out" == "ok" ]] && ok "re-elevation blocked" || fail "got '$out'"
   else
     skip "perl not available"
   fi
@@ -334,6 +341,7 @@ test_rw_symlink_to_outside
 test_hide_does_not_create
 test_hide_existing_chmods_700
 test_uid_drop_actually_isolates
+test_gid_alone_keeps_the_mechanism
 test_uid_drop_keeps_shared_paths
 test_uid_drop_hands_over_private_dir
 test_uid_drop_blocks_root_files

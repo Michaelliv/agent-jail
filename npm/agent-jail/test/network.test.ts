@@ -3,7 +3,7 @@
 //
 // AGENT_JAIL_EXPECT_NETWORK=seccomp-handler|network-namespace makes the run fail unless the probe reports that
 // mechanism (so a host that cannot enforce cannot pass by skipping); AGENT_JAIL_NETWORK_MECHANISM forces it.
-// AGENT_JAIL_EXPECT_FILES=landlock|uid-only does the same for the file mechanism.
+// AGENT_JAIL_EXPECT_FILES=mount-namespace|landlock|uid-only does the same for the file mechanism.
 // AGENT_JAIL_BYPASS_BIN is the bypass program (tests/bypass/bypass.c), needed for the seccomp bypass group.
 // AGENT_JAIL_SSHD_BIN is the test SSH server (tests/sshd), needed for the ssh session and git-over-SSH test.
 // AGENT_JAIL_EXPECT_PIDFD_GETFD=allowed|refused makes the run fail unless the probe reports pidfd_getfd so.
@@ -730,7 +730,7 @@ describe.skipIf(!linux)("capabilities", () => {
     expect(tarballClients.some((ua) => ua.startsWith("Bun/"))).toBe(true);
   }, 90_000);
 
-  // -F none: inside a user namespace ssh refuses the files of /etc/ssh/ssh_config.d (README, known limits).
+  // -F none: inside a user namespace ssh refuses the files of /etc/ssh/ssh_config.d (README, "File owners").
   test.skipIf(!has("ssh"))("ssh reaches an SSH server through the proxy", async () => {
     sshSaw = "";
     await run(`ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p ${sshPort} git@ssh.test true`);

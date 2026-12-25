@@ -1,5 +1,5 @@
-//! Entering a new user namespace with its id maps, for the PID, network and
-//! mount namespace layers.
+//! The switch to the sandbox's identity, and entering a new user namespace with
+//! its id maps, for the PID, network and mount namespace layers.
 //!
 //! Without root a process may map only its own uid and gid, and only after
 //! writing "deny" to setgroups; it does that itself after unshare. Root needs
@@ -9,7 +9,9 @@
 //! parent namespace: a helper forked before unshare writes them.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+const reap = @import("reap.zig");
 const Identity = @import("policy.zig").Identity;
 
 pub const Error = error{ Unshare, IdMap };
@@ -31,16 +33,37 @@ pub fn enter(flags: usize, identity: ?Identity) Error!void {
     writeFile("/proc/self/gid_map", std.fmt.bufPrint(&buf, "{d} {d} 1", .{ gid, gid }) catch unreachable) catch return error.IdMap;
 }
 
-/// In a probe's child: take the ids the sandbox will enter its namespaces
-/// with, as the launcher does when root switches to an identity. A host may let
-/// root create user namespaces and refuse other uids (Ubuntu's AppArmor
-/// default), so a probe as root would promise what the spawn cannot do.
-pub fn becomeIdentity(identity: ?Identity) Error!void {
+pub const SwitchError = error{ SetGid, SetUid };
+
+/// Before entering the PID or mount namespace layer: when root switches to an
+/// identity, take it now. The launcher and the probes of those layers share
+/// this, since a host may let root create user namespaces and refuse other
+/// uids (Ubuntu's AppArmor default).
+pub fn becomeIdentity(identity: ?Identity) SwitchError!void {
     const id = identity orelse return;
-    if (linux.getuid() != 0) return;
-    _ = linux.setgroups(0, undefined);
-    if (!ok(linux.setresgid(id.gid, id.gid, id.gid)) or !ok(linux.setresuid(id.uid, id.uid, id.uid))) return error.IdMap;
+    if (linux.getuid() == 0) try switchTo(id);
 }
+
+/// Drop the supplementary groups, then set gid and uid, in that order: without
+/// uid 0 the gid cannot be set. Inside a user namespace that already runs as
+/// the identity the calls change nothing.
+pub fn switchTo(id: Identity) SwitchError!void {
+    if (builtin.os.tag == .linux) {
+        _ = linux.setgroups(0, undefined);
+        if (!ok(linux.setresgid(id.gid, id.gid, id.gid))) return error.SetGid;
+        if (!ok(linux.setresuid(id.uid, id.uid, id.uid))) return error.SetUid;
+    } else {
+        _ = c.setgroups(0, null);
+        if (c.setregid(id.gid, id.gid) != 0) return error.SetGid;
+        if (c.setreuid(id.uid, id.uid) != 0) return error.SetUid;
+    }
+}
+
+const c = struct {
+    extern "c" fn setgroups(size: usize, list: ?[*]const u32) c_int;
+    extern "c" fn setregid(rgid: u32, egid: u32) c_int;
+    extern "c" fn setreuid(ruid: u32, euid: u32) c_int;
+};
 
 fn enterAsRoot(flags: usize, id: Identity) Error!void {
     var fds: [2]i32 = undefined;
@@ -71,15 +94,9 @@ fn enterAsRoot(flags: usize, id: Identity) Error!void {
     // Closing the pipe without a byte makes the helper exit without writing.
     if (unshared) _ = linux.write(fds[1], "x", 1);
     _ = linux.close(fds[1]);
-    var status: u32 = 0;
-    while (true) {
-        const rc = linux.waitpid(@intCast(fork_rc), &status, 0);
-        if (linux.errno(rc) == .INTR) continue;
-        if (!ok(rc)) return error.IdMap;
-        break;
-    }
+    const helper = reap.child(@intCast(fork_rc));
     if (!unshared) return error.Unshare;
-    if (status != 0) return error.IdMap;
+    if (helper != 0) return error.IdMap;
 }
 
 fn ok(rc: usize) bool {

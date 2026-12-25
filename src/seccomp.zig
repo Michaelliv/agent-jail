@@ -23,6 +23,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const SECCOMP = linux.SECCOMP;
+const reap = @import("reap.zig");
 
 // ── classic BPF ─────────────────────────────────────────────────────
 
@@ -280,15 +281,7 @@ pub fn probe() ProbeResult {
     const fork_rc: isize = @bitCast(linux.fork());
     if (fork_rc < 0) return .{};
     if (fork_rc == 0) linux.exit_group(probeChild());
-    var status: u32 = 0;
-    while (true) {
-        const rc = linux.waitpid(@intCast(fork_rc), &status, 0);
-        if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) != .SUCCESS) return .{};
-        break;
-    }
-    if (status & 0x7f != 0) return .{};
-    const bits = (status >> 8) & 0xff;
+    const bits = reap.exitCode(reap.child(@intCast(fork_rc)) orelse return .{}) orelse return .{};
     return .{
         .filter = bits & 1 != 0,
         .notify = bits & 2 != 0,

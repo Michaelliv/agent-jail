@@ -151,16 +151,12 @@ pub fn main(init: std.process.Init) !u8 {
 
 /// Set the paths' permissions, then run the command under `plan` and `report`.
 fn launch(gpa: std.mem.Allocator, parsed: Args.Parsed, plan: sandbox.Plan, report: probe.Report, stderr: *std.Io.Writer) !u8 {
-    const ids: sandbox.Ids = .{
-        .uid = parsed.uid orelse 0,
-        .gid = parsed.gid orelse parsed.uid orelse 0,
-    };
-    sandbox.applyPermissions(parsed, ids) catch |err| {
+    sandbox.applyPermissions(parsed) catch |err| {
         try stderr.print("agent-jail: applyPermissions failed: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return 1;
     };
-    return sandbox.spawnAndWait(gpa, parsed, ids, plan, report) catch |err| {
+    return sandbox.spawnAndWait(gpa, parsed, plan, report) catch |err| {
         try stderr.print("agent-jail: spawn failed: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return 1;
