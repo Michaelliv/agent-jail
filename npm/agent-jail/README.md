@@ -108,6 +108,8 @@ Docker container) processes the command started keep running. On macOS
 the launcher kills the command's process group when the command exits,
 and a SIGKILL to the launcher leaves the command running.
 
+### File owners in a user namespace
+
 Inside a Linux user namespace files of root show as owned by `nobody`, so
 `ssh` refuses files in `/etc/ssh/ssh_config.d` ("Bad owner or
 permissions"). Use `ssh -F none`, or `GIT_SSH_COMMAND="ssh -F none"` for git.
