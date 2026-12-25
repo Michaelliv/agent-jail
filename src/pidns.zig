@@ -45,17 +45,19 @@ pub const Error = error{
 ///
 /// Needed because some hosts allow unshare(CLONE_NEWUSER) but restrict
 /// uid_map writes (certain CI runners, some systemd-nspawn configs) or
-/// refuse the /proc mount (containers with masked /proc paths).
-pub fn probe() bool {
+/// refuse the /proc mount (containers with masked /proc paths). `identity`
+/// is the one the sandbox will switch to, null for none.
+pub fn probe(identity: ?Identity) bool {
     if (builtin.os.tag != .linux) return false;
     const fork_rc: isize = @bitCast(linux.fork());
     if (fork_rc < 0) return false;
-    if (fork_rc == 0) linux.exit_group(probeChild());
+    if (fork_rc == 0) linux.exit_group(probeChild(identity));
     return waitClean(@intCast(fork_rc));
 }
 
-fn probeChild() u8 {
-    enter(null) catch return 1;
+fn probeChild(identity: ?Identity) u8 {
+    userns.becomeIdentity(identity) catch return 1;
+    enter(identity) catch return 1;
     const fork_rc: isize = @bitCast(linux.fork());
     if (fork_rc < 0) return 2;
     if (fork_rc == 0) {

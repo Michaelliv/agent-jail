@@ -123,8 +123,9 @@ describe.skipIf(!linux)("files", () => {
     for (const name of top) expect(allowed.has(name)).toBe(true);
   });
 
+  // With the uid switch a hidden directory is 0700 and the caller's, so the uid reaches nothing below it (README).
   test("a grant inside a hidden path inside a grant is reachable under the mount namespace, the rest stays hidden", async () => {
-    if (mechanism !== "mount-namespace") return;
+    if (mechanism !== "mount-namespace" || root) return;
     const granted = join(hidden, "granted");
     const r = await run(`cat ${granted}/file && echo y > ${granted}/new && cat ${granted}/new; cat ${hidden}/secret 2>/dev/null; ls ${hidden}`, work, policy([granted]));
     expect(r.stderr).toBe("");
@@ -132,7 +133,7 @@ describe.skipIf(!linux)("files", () => {
   });
 
   test("under a grant of / a grant inside a hidden path is reachable, the rest stays hidden", async () => {
-    if (mechanism !== "mount-namespace") return;
+    if (mechanism !== "mount-namespace" || root) return;
     const granted = join(hidden, "granted");
     const p: JailPolicy = { ...policy(), files: { readOnly: ["/"], readWrite: [granted, "/dev/null"], hidden: [hidden] } };
     const r = await run(`cat ${granted}/file && echo z > ${granted}/new2 && cat ${granted}/new2; cat ${hidden}/secret 2>/dev/null; ls ${hidden}`, work, p);

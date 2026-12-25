@@ -124,8 +124,8 @@ hostReport();  // what the host offers: Landlock ABI, user, PID and network name
 
 `probe` runs `agent-jail --probe` once per policy shape (whether there are
 file rules, whether hidden paths lie inside granted ones, the network
-settings other than the proxy and Unix sockets, whether an identity is
-set, `require`) and returns which mechanism enforces each limit (`files`, `network`),
+settings other than the proxy and Unix sockets, the identity,
+`require`) and returns which mechanism enforces each limit (`files`, `network`),
 whether other destinations are redirected (`redirects`), and one line per
 limit that was asked for and is not enforced (`notEnforced`). `spawn` calls
 it first.

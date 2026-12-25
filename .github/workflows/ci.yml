@@ -103,6 +103,14 @@ jobs:
           SSHD_GOPROXY: https://proxy.golang.org
         run: ./tests/run-linux-setups.sh
 
+      # The uid switch together with the PID and mount namespace layers.
+      - name: Direct setup as root
+        working-directory: npm/agent-jail
+        run: |
+          sudo env "PATH=$PATH" AGENT_JAIL_TEST_UID="$(id -u)" AGENT_JAIL_TEST_GID="$(id -g)" \
+            AGENT_JAIL_BYPASS_BIN="$GITHUB_WORKSPACE/zig-out/test-bin/bypass" \
+            AGENT_JAIL_EXPECT_FILES=mount-namespace AGENT_JAIL_EXPECT_NETWORK=seccomp-handler bun test test/
+
   cross-compile:
     runs-on: ubuntu-latest
     steps:

@@ -220,7 +220,9 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
   directories the launch fails with `agent-jail: exec failed`. A policy
   that grants `/` itself keeps the host's root and only covers the hidden
   paths (grants inside them stay reachable). A path both granted and
-  hidden is hidden; a grant inside a hidden path is reachable. A working directory outside the policy is replaced by `/` with a
+  hidden is hidden; a grant inside a hidden path is reachable, except with
+  the uid switch: a hidden directory is then 0700 and owned by the caller, so
+  the uid cannot enter it and the launch is refused. A working directory outside the policy is replaced by `/` with a
   warning on stderr. Without Landlock, `/proc/PID/root` of the uid's
   processes outside the sandbox stays reachable (reported in
   `notEnforced`). The flag form uses it only with the network or require
@@ -352,7 +354,7 @@ zig build test                              # unit (Zig)
 python3 tests/unix-socket.py                 # real connections + fallback contract
 ./tests/integration.sh                      # 13 end-to-end
 ./tests/probe.sh                            # 12 syscall-level probes through zig-out/bin/probe (2 root-only)
-./tests/security.sh                         # 29 probes (6 root-only)
+./tests/security.sh                         # 32 probes (8 root-only)
 ./tests/harder.sh                           # 18 adversarial (4 root-only)
 ./tests/landlock.sh                         # 11 Landlock-backend probes (1 root-only)
 ./tests/pidns.sh                            # 7 PID-namespace probes: PID 2 under init, /proc,

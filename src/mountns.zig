@@ -47,12 +47,14 @@ pub const Grants = struct {
 };
 
 /// True when a throwaway child in fresh user and mount namespaces can build
-/// a new root holding /proc and pivot into it.
-pub fn probe() bool {
+/// a new root holding /proc and pivot into it. `identity` is the one the
+/// sandbox will switch to, null for none.
+pub fn probe(identity: ?policy.Identity) bool {
     if (builtin.os.tag != .linux) return false;
     const fork_rc: isize = @bitCast(linux.fork());
     if (fork_rc < 0) return false;
     if (fork_rc == 0) {
+        userns.becomeIdentity(identity) catch linux.exit_group(1);
         enter(null) catch linux.exit_group(1);
         // The working directory may lie outside the probe's root.
         _ = linux.chdir("/");
@@ -526,7 +528,7 @@ fn canEnter() bool {
 
 test "a child gets a root with only the granted paths" {
     if (!canEnter()) return error.SkipZigTest;
-    try std.testing.expect(probe());
+    try std.testing.expect(probe(null));
 }
 
 /// Files below /tmp for the hidden-path tests: `at(i)` is `layout[i]` below

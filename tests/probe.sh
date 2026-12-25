@@ -41,6 +41,7 @@ EX_EACCES=13
 EX_ENOENT=2
 EX_EROFS=30
 EX_EPERM=1
+EX_EINVAL=22
 
 # Capability detection.
 is_linux() { [[ "$(uname -s)" == "Linux" ]]; }
@@ -219,7 +220,12 @@ test_setuid_back_to_root_fails() {
   run_probe --uid "$uid" --rw "$TMP/wsp" -- setuid 0
   # (note: run_probe already passes --best-effort + system-ro + probe dir)
   local rc=$?
-  [[ $rc -eq $EX_EPERM ]] && ok "setuid(0) → EPERM" || fail "expected EPERM, got $rc"
+  # EINVAL: inside the PID namespace layer's user namespace uid 0 does not exist.
+  if [[ $rc -eq $EX_EPERM || $rc -eq $EX_EINVAL ]]; then
+    ok "setuid(0) refused (rc=$rc)"
+  else
+    fail "expected EPERM or EINVAL, got $rc"
+  fi
 }
 
 # ── --system-ro ────────────────────────────────────────────────────

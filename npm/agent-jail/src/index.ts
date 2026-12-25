@@ -227,8 +227,8 @@ function hiddenUnderGrants(f: JailPolicy["files"]): "none" | "listable" | "reada
   return result;
 }
 
-/** The policy the probe decides on: the parts of `policy` the decision depends on, with placeholders for the paths,
- *  the proxy's address and the identity. Policies of the same shape give the same value, so its JSON keys the kept
+/** The policy the probe decides on: the parts of `policy` the decision depends on, with placeholders for the paths
+ *  and the proxy's address. Policies of the same shape give the same value, so its JSON keys the kept
  *  results, and probing never touches the caller's paths. */
 function probePolicy(policy: JailPolicy): JailPolicy {
   const f = policy.files;
@@ -253,7 +253,7 @@ function probePolicy(policy: JailPolicy): JailPolicy {
             allowLoopbackListen: n.allowLoopbackListen ?? false,
           }
         : { mode: n.mode },
-    ...(policy.identity ? { identity: { uid: 0, gid: 0 } } : {}),
+    ...(policy.identity ? { identity: { uid: policy.identity.uid, gid: policy.identity.gid } } : {}),
     require: policy.require,
   };
 }

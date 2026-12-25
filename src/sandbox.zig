@@ -185,7 +185,8 @@ pub fn pickBackend(args: Args.Parsed) Backend {
 /// double-fork flow on hosts where the namespace setup is half-broken (some
 /// CI runners, restricted containers).
 pub fn pickPlan(args: Args.Parsed) Plan {
-    return .{ .backend = pickBackend(args), .pid_isolation = wantsSandbox(args) and pidns.probe() };
+    const identity: ?policy.Identity = if (args.uid) |uid| .{ .uid = uid, .gid = args.gid orelse uid } else null;
+    return .{ .backend = pickBackend(args), .pid_isolation = wantsSandbox(args) and pidns.probe(identity) };
 }
 
 /// The plan of a policy (`--policy-fd` or the network and require flags),
@@ -485,9 +486,10 @@ fn runIntermediate(
     extra: *const ChildExtra,
     parent_pid: std.c.pid_t,
 ) noreturn {
-    dieWithParent(parent_pid);
     _ = c.setpgid(0, 0);
     if (args.uid != null and c.getuid() == 0) switchIdentity(ids);
+    // After the switch: a uid change clears the parent-death signal.
+    dieWithParent(parent_pid);
     const identity: ?policy.Identity = if (args.uid != null) .{ .uid = ids.uid, .gid = ids.gid } else null;
     pidns.enter(identity) catch |err| {
         var msg_buf: [160]u8 = undefined;

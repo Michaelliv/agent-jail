@@ -87,7 +87,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (parsed.probe) {
-        const host = probe.detect(true);
+        const host = probe.detect(true, if (pol) |p| p.identity else null);
         const report: ?probe.Report = if (pol) |p| probe.decide(host, p, probe.forcedMechanism()) else null;
         var aw: std.Io.Writer.Allocating = .init(arena);
         try probe.writeJson(&aw.writer, host, report);
@@ -171,7 +171,7 @@ fn launch(gpa: std.mem.Allocator, parsed: Args.Parsed, plan: sandbox.Plan, repor
 /// mechanisms, and a limit no mechanism enforces stops the spawn under
 /// `require: "all"` or prints one warning line under "best-effort".
 fn runPolicy(gpa: std.mem.Allocator, arena: std.mem.Allocator, flags: Args.Parsed, p: policy.Policy, stderr: *std.Io.Writer) !u8 {
-    const host = probe.detect(p.network.limited());
+    const host = probe.detect(p.network.limited(), p.identity);
     const report = probe.decide(host, p, probe.forcedMechanism());
     for (report.notEnforced()) |line| {
         if (p.require == .all) {

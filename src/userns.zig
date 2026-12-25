@@ -31,6 +31,17 @@ pub fn enter(flags: usize, identity: ?Identity) Error!void {
     writeFile("/proc/self/gid_map", std.fmt.bufPrint(&buf, "{d} {d} 1", .{ gid, gid }) catch unreachable) catch return error.IdMap;
 }
 
+/// In a probe's child: take the ids the sandbox will enter its namespaces
+/// with, as the launcher does when root switches to an identity. A host may let
+/// root create user namespaces and refuse other uids (Ubuntu's AppArmor
+/// default), so a probe as root would promise what the spawn cannot do.
+pub fn becomeIdentity(identity: ?Identity) Error!void {
+    const id = identity orelse return;
+    if (linux.getuid() != 0) return;
+    _ = linux.setgroups(0, undefined);
+    if (!ok(linux.setresgid(id.gid, id.gid, id.gid)) or !ok(linux.setresuid(id.uid, id.uid, id.uid))) return error.IdMap;
+}
+
 fn enterAsRoot(flags: usize, id: Identity) Error!void {
     var fds: [2]i32 = undefined;
     if (!ok(linux.pipe2(&fds, .{ .CLOEXEC = true }))) return error.IdMap;

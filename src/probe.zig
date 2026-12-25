@@ -118,8 +118,10 @@ pub fn forcedMechanism() Force {
 var kernel_buf: [65]u8 = undefined;
 
 /// `network`: also probe the network mechanisms (two more throwaway
-/// children); a spawn with an open network skips them.
-pub fn detect(network: bool) Host {
+/// children); a spawn with an open network skips them. `identity`: the one
+/// the policy switches to; as root, the PID and mount namespace layers are
+/// probed with it, since they are set up after the switch.
+pub fn detect(network: bool, identity: ?policy_mod.Identity) Host {
     var h: Host = .{};
     const uts = std.posix.uname();
     const rel = std.mem.sliceTo(&uts.release, 0);
@@ -129,8 +131,8 @@ pub fn detect(network: bool) Host {
     if (builtin.os.tag != .linux) return h;
 
     h.landlock_abi = landlock.probeAbi() catch 0;
-    h.pid_namespace = pidns.probe();
-    h.mount_namespace = mountns.probe();
+    h.pid_namespace = pidns.probe(identity);
+    h.mount_namespace = mountns.probe(identity);
     h.pidfd_getfd = handler.pidfdGetfdAllowed();
     if (network) {
         const ns = netns.probe();
