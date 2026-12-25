@@ -181,7 +181,9 @@ jailed.onRefused((r) => console.log(`refused ${r.protocol} ${r.address}:${r.port
 - `probe(policy)` runs `agent-jail --probe --policy-fd 3` once per policy
   shape and returns which mechanism enforces each limit on this host;
   `report()` returns the last result for a dashboard, `hostReport()` what
-  the host offers. With `require: "all"`, a limit no mechanism enforces
+  the host offers (among others `pidfdGetfd`: no system-call filter
+  refuses `pidfd_getfd`, so the seccomp handler listens on the caller's
+  socket itself; see the known limits below). With `require: "all"`, a limit no mechanism enforces
   makes `spawn` reject with a `JailError` carrying the report (the
   launcher refuses too).
 - As with the flags, `readWrite` paths are created when missing (mode
@@ -268,7 +270,9 @@ checks the descriptor and lets `listen` continue: a program that swaps
 descriptors between threads during `listen` may get a TCP socket to listen
 on a loopback port, and with `allowLoopbackListen` during `bind` and
 `listen` an IPv6 socket to listen on every interface where Landlock has no
-TCP rules (kernels before 6.7, or Landlock refused). A
+TCP rules (kernels before 6.7, or Landlock refused). The probe reports
+this host as `pidfdGetfd: false` and names the gap in `notEnforced`, so
+`require: "all"` refuses a policy with a limited network there. A
 process that outlives the launcher (only possible after a SIGKILL to the
 launcher on a host without the PID namespace) can no longer connect.
 

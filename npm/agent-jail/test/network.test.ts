@@ -6,9 +6,10 @@
 // AGENT_JAIL_EXPECT_FILES=landlock|uid-only does the same for the file mechanism.
 // AGENT_JAIL_BYPASS_BIN is the bypass program (tests/bypass/bypass.c), needed for the seccomp bypass group.
 // AGENT_JAIL_SSHD_BIN is the test SSH server (tests/sshd), needed for the ssh session and git-over-SSH test.
+// AGENT_JAIL_EXPECT_PIDFD_GETFD=allowed|refused makes the run fail unless the probe reports pidfd_getfd so.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn as spawnChild } from "node:child_process";
 import { createSocket, type Socket as UdpSocket } from "node:dgram";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -17,13 +18,14 @@ import { createServer as createHttpsServer, type Server as HttpsServer } from "n
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { probe, spawn, type JailPolicy, type RefusedConnection } from "../src/index.ts";
+import { binaryPath, hostReport, probe, spawn, type JailHost, type JailPolicy, type RefusedConnection } from "../src/index.ts";
 import { startReferenceProxy, type ReferenceProxy } from "../src/testing.ts";
 
 const linux = process.platform === "linux";
 const expected = process.env.AGENT_JAIL_EXPECT_NETWORK;
 const expectedFiles = process.env.AGENT_JAIL_EXPECT_FILES;
 const bypassBin = process.env.AGENT_JAIL_BYPASS_BIN;
+const expectedPidfdGetfd = process.env.AGENT_JAIL_EXPECT_PIDFD_GETFD;
 const sshdBin = process.env.AGENT_JAIL_SSHD_BIN;
 const root = linux && process.getuid?.() === 0;
 const identity = root ? { uid: Number(process.env.AGENT_JAIL_TEST_UID ?? 1000), gid: Number(process.env.AGENT_JAIL_TEST_GID ?? 1000) } : undefined;
@@ -42,6 +44,8 @@ if (bypassBin) readOnly.push(dirname(bypassBin));
 let work: string;
 let mechanism: string;
 let filesMechanism: string;
+let notEnforced: string[];
+let host: JailHost;
 
 function files() {
   return { readOnly, readWrite: [work, "/dev/null", "/dev/tty"], listOnly: ["/"] };
@@ -95,6 +99,8 @@ beforeAll(async () => {
   const rep = await probe(proxyPolicy(ep));
   mechanism = rep.network;
   filesMechanism = rep.files;
+  notEnforced = rep.notEnforced;
+  host = hostReport()!;
 });
 
 afterAll(async () => {
@@ -107,6 +113,32 @@ describe.skipIf(!linux)("network", () => {
     if (expected) expect(mechanism).toBe(expected);
     else expect(["seccomp-handler", "network-namespace"]).toContain(mechanism);
     if (expectedFiles) expect(filesMechanism).toBe(expectedFiles);
+  });
+
+  // Where a system-call filter refuses pidfd_getfd the handler lets listen continue after its check (README, known
+  // limits); the probe names that in notEnforced.
+  test("the probe reports pidfd_getfd, and the listen fallback in notEnforced only where the handler uses it", () => {
+    const state = host.pidfdGetfd ? "allowed" : "refused";
+    if (expectedPidfdGetfd) expect(state).toBe(expectedPidfdGetfd);
+    if (bypassBin) expect(execFileSync(bypassBin, ["pidfd-getfd"], { encoding: "utf8" }).trim()).toBe(`pidfd-getfd ${state}`);
+    const listenLines = notEnforced.filter((l) => l.startsWith("network: a program that swaps descriptors between threads during listen"));
+    expect(listenLines.length).toBe(mechanism === "seccomp-handler" && !host.pidfdGetfd ? 1 : 0);
+  });
+
+  test("the TypeScript probe and the launcher's --probe agree", async () => {
+    for (const extra of [{}, { allowLoopbackListen: true }]) {
+      const policy = proxyPolicy(ep, extra);
+      const ts = await probe(policy);
+      const child = spawnChild(binaryPath(), ["--probe", "--policy-fd", "3"], { stdio: ["ignore", "pipe", "inherit", "pipe"] });
+      let stdout = "";
+      child.stdout!.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+      (child.stdio[3] as NodeJS.WritableStream).end(JSON.stringify(policy));
+      expect(await new Promise<number | null>((r) => child.on("close", (c) => r(c)))).toBe(0);
+      const out = JSON.parse(stdout);
+      expect(out.host.pidfdGetfd).toBe(hostReport()!.pidfdGetfd);
+      expect(out.report.network).toBe(ts.network);
+      expect(out.report.notEnforced).toEqual(ts.notEnforced);
+    }
   });
 
   test("a connection to the proxy arrives without a header", async () => {

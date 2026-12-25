@@ -15,6 +15,7 @@ const pidns = @import("pidns.zig");
 const mountns = @import("mountns.zig");
 const netns = @import("netns.zig");
 const seccomp = @import("seccomp.zig");
+const handler = @import("handler.zig");
 
 const Policy = policy_mod.Policy;
 
@@ -47,6 +48,9 @@ pub const Host = struct {
     seccomp_addfd: bool = false,
     /// SECCOMP_ADDFD_FLAG_SEND (Linux 5.14).
     seccomp_addfd_send: bool = false,
+    /// pidfd_getfd is allowed (no system-call filter refuses it), so the
+    /// seccomp handler listens on the caller's socket itself.
+    pidfd_getfd: bool = false,
     /// The conntrack module is loaded on the host kernel.
     conntrack: bool = false,
     cap_net_admin: bool = false,
@@ -127,6 +131,7 @@ pub fn detect(network: bool) Host {
     h.landlock_abi = landlock.probeAbi() catch 0;
     h.pid_namespace = pidns.probe();
     h.mount_namespace = mountns.probe();
+    h.pidfd_getfd = handler.pidfdGetfdAllowed();
     if (network) {
         const ns = netns.probe();
         h.network_namespaces = ns.namespaces;
@@ -243,6 +248,12 @@ pub fn decide(host: Host, p: Policy, force: Force) Report {
                 r.redirects = e != null and e.?.redirect;
                 r.landlock_port_rule = host.landlock_abi >= 4;
                 r.addfd_send = host.seccomp_addfd_send;
+                // Where pidfd_getfd is refused the handler checks the
+                // descriptor and lets listen continue (handler.listenInKernel).
+                if (!host.pidfd_getfd) r.add(if (e != null and e.?.allow_loopback_listen and !r.landlock_port_rule)
+                    "network: a program that swaps descriptors between threads during listen can get a TCP socket listening on a loopback port, and during bind and listen an IPv6 socket listening on every interface (a system-call filter refuses pidfd_getfd and Landlock has no TCP rules; Docker allows pidfd_getfd with --cap-add SYS_PTRACE)"
+                else
+                    "network: a program that swaps descriptors between threads during listen can get a TCP socket listening on a loopback port (a system-call filter refuses pidfd_getfd; Docker allows it with --cap-add SYS_PTRACE)");
             } else if (use_namespace) {
                 r.network = .@"network-namespace";
                 r.redirects = e != null and e.?.redirect and host.namespace_redirect;
@@ -275,9 +286,9 @@ pub fn writeJson(w: *std.Io.Writer, host: Host, report: ?Report) std.Io.Writer.E
         .{ "networkNamespaces", host.network_namespaces }, .{ "namespaceRedirect", host.namespace_redirect },
         .{ "seccompFilter", host.seccomp_filter },         .{ "seccompNotify", host.seccomp_notify },
         .{ "seccompAddfd", host.seccomp_addfd },           .{ "seccompAddfdSend", host.seccomp_addfd_send },
-        .{ "conntrack", host.conntrack },                  .{ "capNetAdmin", host.cap_net_admin },
-        .{ "capSysPtrace", host.cap_sys_ptrace },          .{ "gvisor", host.gvisor },
-        .{ "container", host.container },
+        .{ "pidfdGetfd", host.pidfd_getfd },               .{ "conntrack", host.conntrack },
+        .{ "capNetAdmin", host.cap_net_admin },            .{ "capSysPtrace", host.cap_sys_ptrace },
+        .{ "gvisor", host.gvisor },                        .{ "container", host.container },
     }) |kv| {
         try s.objectField(kv[0]);
         try s.write(kv[1]);
@@ -318,6 +329,7 @@ const linux_host: Host = .{
     .seccomp_notify = true,
     .seccomp_addfd = true,
     .seccomp_addfd_send = true,
+    .pidfd_getfd = true,
 };
 
 fn proxyPolicy(redirect: bool) Policy {
@@ -420,6 +432,32 @@ test "report JSON carries every field" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\"network\":\"seccomp-handler\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"landlockAbi\":8") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"notEnforced\":[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"pidfdGetfd\":true") != null);
+}
+
+test "pidfd_getfd refused: the handler's listen fallback is reported" {
+    var h = linux_host;
+    h.pidfd_getfd = false;
+    const listen_line = "network: a program that swaps descriptors between threads during listen can get a TCP socket listening on a loopback port";
+    for ([_]Policy{ proxyPolicy(true), .{ .network = .none } }) |p| {
+        const r = decide(h, p, .auto);
+        try std.testing.expectEqual(NetworkMechanism.@"seccomp-handler", r.network);
+        try std.testing.expectEqual(@as(usize, 1), r.notEnforced().len);
+        try std.testing.expect(std.mem.startsWith(u8, r.notEnforced()[0], listen_line ++ " ("));
+    }
+    // With allowLoopbackListen the IPv6 case is added where Landlock has no TCP rules.
+    var listening = proxyPolicy(true);
+    listening.network.proxy.allow_loopback_listen = true;
+    try std.testing.expect(std.mem.startsWith(u8, decide(h, listening, .auto).notEnforced()[0], listen_line ++ " ("));
+    h.landlock_abi = 3;
+    const v6 = decide(h, listening, .auto);
+    try std.testing.expectEqual(@as(usize, 1), v6.notEnforced().len);
+    try std.testing.expect(std.mem.startsWith(u8, v6.notEnforced()[0], listen_line ++ ", and during bind and listen an IPv6 socket"));
+    // Not reported for the network namespace, an open network, or where pidfd_getfd works.
+    try std.testing.expectEqual(@as(usize, 1), decide(h, proxyPolicy(true), .network_namespace).notEnforced().len);
+    try std.testing.expectEqual(@as(usize, 0), decide(h, .{}, .auto).notEnforced().len);
+    h.pidfd_getfd = true;
+    try std.testing.expectEqual(@as(usize, 0), decide(h, listening, .auto).notEnforced().len);
 }
 
 test "Landlock without a uid switch reports hidden paths inside a grant" {

@@ -950,7 +950,7 @@ fn openPidfd(tid: u32) i32 {
 /// True when this process may call pidfd_getfd: the kernel answers a call
 /// without a pidfd with EBADF, a system-call filter that refuses it with
 /// another error (EPERM under Docker's default profile).
-fn pidfdGetfdAllowed() bool {
+pub fn pidfdGetfdAllowed() bool {
     return linux.errno(linux.pidfd_getfd(-1, 0, 0)) == .BADF;
 }
 
