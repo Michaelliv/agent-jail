@@ -116,13 +116,22 @@ describe.skipIf(!linux)("network", () => {
   });
 
   // Where a system-call filter refuses pidfd_getfd the handler lets listen continue after its check (README, known
-  // limits); the probe names that in notEnforced.
-  test("the probe reports pidfd_getfd, and the listen fallback in notEnforced only where the handler uses it", () => {
+  // limits); the probe names it in notEnforced only where it breaks what the policy asked.
+  test("the probe reports pidfd_getfd, and the listen fallback in notEnforced only where it breaks the policy", async () => {
     const state = host.pidfdGetfd ? "allowed" : "refused";
     if (expectedPidfdGetfd) expect(state).toBe(expectedPidfdGetfd);
     if (bypassBin) expect(execFileSync(bypassBin, ["pidfd-getfd"], { encoding: "utf8" }).trim()).toBe(`pidfd-getfd ${state}`);
-    const listenLines = notEnforced.filter((l) => l.startsWith("network: a program that swaps descriptors between threads during listen"));
-    expect(listenLines.length).toBe(mechanism === "seccomp-handler" && !host.pidfdGetfd ? 1 : 0);
+    const fallback = mechanism === "seccomp-handler" && !host.pidfdGetfd;
+    const lines = (report: string[], prefix: string) => report.filter((l) => l.startsWith(prefix)).length;
+    const forbidden = "network: a program that swaps descriptors between threads during listen can get a TCP socket listening on a loopback port, which the policy forbids";
+    const everyInterface = "network: a program that swaps descriptors between threads during bind and listen can get an IPv6 TCP socket listening on every interface";
+    // Listening forbidden: the race gives a loopback listener the policy forbids.
+    expect(lines(notEnforced, forbidden)).toBe(fallback ? 1 : 0);
+    expect(lines(notEnforced, everyInterface)).toBe(0);
+    // allowLoopbackListen: a loopback listener is allowed; only without Landlock TCP rules the race gives more.
+    const listening = (await probe(proxyPolicy(ep, { allowLoopbackListen: true }))).notEnforced;
+    expect(lines(listening, forbidden)).toBe(0);
+    expect(lines(listening, everyInterface)).toBe(fallback && host.landlockAbi < 4 ? 1 : 0);
   });
 
   test("the TypeScript probe and the launcher's --probe agree", async () => {

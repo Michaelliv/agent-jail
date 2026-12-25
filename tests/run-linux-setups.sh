@@ -6,12 +6,14 @@
 #   4. directly, with the network namespace forced (mount namespace and Landlock)
 #   5. docker run with --cap-add SYS_PTRACE, as root: the probe tests only (Docker's default profile then allows
 #      pidfd_getfd, which setup 2 lacks)
+#   6. docker run with Landlock and pidfd_getfd refused, as root: the probe tests only (the listen fallback without
+#      Landlock TCP rules)
 # Each setup fails when the probe does not report its mechanisms and whether pidfd_getfd is allowed. Setups 1 and 4 run the debug build, whose safety
-# checks stop on an overflow or a bad index; setups 2, 3 and 5 run the build the release ships.
+# checks stop on an overflow or a bad index; setups 2, 3, 5 and 6 run the build the release ships.
 #
 # Environment:
 #   ZIG, BUN                 tool paths (default: zig and bun on PATH)
-#   AGENT_JAIL_TEST_IMAGE    image for setups 2, 3 and 5; default: build tests/docker/Dockerfile as agent-jail-test
+#   AGENT_JAIL_TEST_IMAGE    image for setups 2, 3, 5 and 6; default: build tests/docker/Dockerfile as agent-jail-test
 #   SETUPS                   which setups to run, e.g. "1 4" (default: all)
 #   SSHD_GOPROXY             GOPROXY for building the test SSH server (tests/sshd); default off, so only Go's
 #                            module cache is used. Without Go or the cached modules the ssh session test is skipped.
@@ -24,7 +26,7 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 zig="${ZIG:-zig}"
 bun="${BUN:-bun}"
 bun="$(command -v "$bun")"
-setups="${SETUPS:-1 2 3 4 5}"
+setups="${SETUPS:-1 2 3 4 5 6}"
 pkg="$repo/npm/agent-jail"
 bypass="$repo/zig-out/test-bin/bypass"
 arch="$(uname -m)"
@@ -44,7 +46,7 @@ sshd_env=()
 [[ -x "$sshd" ]] && sshd_env=(AGENT_JAIL_SSHD_BIN="$sshd")
 
 image="${AGENT_JAIL_TEST_IMAGE:-}"
-if [[ " $setups " == *" 2 "* || " $setups " == *" 3 "* || " $setups " == *" 5 "* ]] && [[ -z "$image" ]]; then
+if [[ " $setups " == *" 2 "* || " $setups " == *" 3 "* || " $setups " == *" 5 "* || " $setups " == *" 6 "* ]] && [[ -z "$image" ]]; then
   image=agent-jail-test
   docker build -t "$image" "$repo/tests/docker"
 fi
@@ -80,6 +82,9 @@ for s in $setups; do
          "$bun" test test/network.test.ts test/flags.test.ts test/files.test.ts test/processes.test.ts ;;
     5) run_setup "5 docker with SYS_PTRACE" in_docker --cap-add SYS_PTRACE -e AGENT_JAIL_EXPECT_FILES=landlock \
          -e AGENT_JAIL_EXPECT_PIDFD_GETFD=allowed "$image" /opt/bun/bun test test/network.test.ts -t probe ;;
+    6) run_setup "6 docker without Landlock and pidfd_getfd" in_docker -e AGENT_JAIL_EXPECT_FILES=uid-only \
+         -e AGENT_JAIL_EXPECT_PIDFD_GETFD=refused --security-opt seccomp="$repo/tests/docker/no-landlock-no-pidfd-getfd.json" \
+         "$image" /opt/bun/bun test test/network.test.ts -t probe ;;
     *) echo "unknown setup $s" >&2; exit 2 ;;
   esac
 done

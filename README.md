@@ -266,14 +266,17 @@ loopback address and port the command listened on stay reachable for it
 after it closes them, also when a service of the host takes them. Where
 a system-call filter around agent-jail refuses `pidfd_getfd` (Docker's
 default profile allows it only with `--cap-add SYS_PTRACE`), the handler
-checks the descriptor and lets `listen` continue: a program that swaps
-descriptors between threads during `listen` may get a TCP socket to listen
-on a loopback port, and with `allowLoopbackListen` during `bind` and
-`listen` an IPv6 socket to listen on every interface where Landlock has no
-TCP rules (kernels before 6.7, or Landlock refused). The probe reports
-this host as `pidfdGetfd: false` and names the gap in `notEnforced`, so
-`require: "all"` refuses a policy with a limited network there. A
-process that outlives the launcher (only possible after a SIGKILL to the
+checks the descriptor and lets `listen` continue. The probe reports this
+host as `pidfdGetfd: false`, and names the gap in `notEnforced` (so
+`require: "all"` refuses) only where it breaks what the policy asked:
+
+| Policy | What a program that swaps descriptors between threads can get | In `notEnforced` |
+|---|---|---|
+| `allowLoopbackListen`, Landlock with TCP rules (6.7+) | a loopback listener, which the policy allows | nothing |
+| `allowLoopbackListen`, Landlock without TCP rules (kernels before 6.7, or Landlock refused) | during `bind` and `listen`, an IPv6 socket listening on every interface, reachable from other machines | that |
+| listening forbidden (network `none`, or `proxy` without `allowLoopbackListen`) | during `listen`, a TCP socket listening on a loopback port, which the policy forbids | that |
+
+A process that outlives the launcher (only possible after a SIGKILL to the
 launcher on a host without the PID namespace) can no longer connect.
 
 ## What it doesn't do

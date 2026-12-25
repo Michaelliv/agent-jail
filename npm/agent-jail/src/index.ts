@@ -94,7 +94,8 @@ export interface JailHost {
   seccompAddfd: boolean;
   seccompAddfdSend: boolean;
   /** pidfd_getfd is allowed (no system-call filter refuses it), so the seccomp handler listens on the caller's socket
-   *  itself; where it is refused, `notEnforced` names what a descriptor swap during `listen` can still do. */
+   *  itself; where it is refused, `notEnforced` names what a descriptor swap during `listen` can still do when that breaks
+   *  the policy (README, known limits). */
   pidfdGetfd: boolean;
   conntrack: boolean;
   capNetAdmin: boolean;

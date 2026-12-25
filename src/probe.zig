@@ -175,6 +175,13 @@ fn effectiveCaps() u64 {
 
 // ── decision ────────────────────────────────────────────────────────
 
+/// What a descriptor swap gives where pidfd_getfd is refused and the policy
+/// forbids listening.
+const listen_forbidden_gap = "network: a program that swaps descriptors between threads during listen can get a TCP socket listening on a loopback port, which the policy forbids (a system-call filter refuses pidfd_getfd; Docker allows it with --cap-add SYS_PTRACE)";
+/// What a descriptor swap gives where pidfd_getfd is refused, the policy
+/// allows loopback listening and Landlock has no TCP rules.
+const listen_every_interface_gap = "network: a program that swaps descriptors between threads during bind and listen can get an IPv6 TCP socket listening on every interface, reachable from other machines (a system-call filter refuses pidfd_getfd and Landlock has no TCP rules; Docker allows pidfd_getfd with --cap-add SYS_PTRACE)";
+
 pub fn decide(host: Host, p: Policy, force: Force) Report {
     var r: Report = .{};
     const is_linux = std.mem.eql(u8, host.os, "linux");
@@ -250,10 +257,14 @@ pub fn decide(host: Host, p: Policy, force: Force) Report {
                 r.addfd_send = host.seccomp_addfd_send;
                 // Where pidfd_getfd is refused the handler checks the
                 // descriptor and lets listen continue (handler.listenInKernel).
-                if (!host.pidfd_getfd) r.add(if (e != null and e.?.allow_loopback_listen and !r.landlock_port_rule)
-                    "network: a program that swaps descriptors between threads during listen can get a TCP socket listening on a loopback port, and during bind and listen an IPv6 socket listening on every interface (a system-call filter refuses pidfd_getfd and Landlock has no TCP rules; Docker allows pidfd_getfd with --cap-add SYS_PTRACE)"
-                else
-                    "network: a program that swaps descriptors between threads during listen can get a TCP socket listening on a loopback port (a system-call filter refuses pidfd_getfd; Docker allows it with --cap-add SYS_PTRACE)");
+                // Reported only where that breaks what the policy asked: a
+                // loopback listener the policy allows is no gap.
+                if (!host.pidfd_getfd) {
+                    if (e == null or !e.?.allow_loopback_listen)
+                        r.add(listen_forbidden_gap)
+                    else if (!r.landlock_port_rule)
+                        r.add(listen_every_interface_gap);
+                }
             } else if (use_namespace) {
                 r.network = .@"network-namespace";
                 r.redirects = e != null and e.?.redirect and host.namespace_redirect;
@@ -435,29 +446,31 @@ test "report JSON carries every field" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\"pidfdGetfd\":true") != null);
 }
 
-test "pidfd_getfd refused: the handler's listen fallback is reported" {
+test "pidfd_getfd refused: the listen fallback is reported only where it breaks the policy" {
     var h = linux_host;
     h.pidfd_getfd = false;
-    const listen_line = "network: a program that swaps descriptors between threads during listen can get a TCP socket listening on a loopback port";
+    // Listening forbidden (network none, proxy without allowLoopbackListen): a forbidden loopback listener.
     for ([_]Policy{ proxyPolicy(true), .{ .network = .none } }) |p| {
         const r = decide(h, p, .auto);
         try std.testing.expectEqual(NetworkMechanism.@"seccomp-handler", r.network);
         try std.testing.expectEqual(@as(usize, 1), r.notEnforced().len);
-        try std.testing.expect(std.mem.startsWith(u8, r.notEnforced()[0], listen_line ++ " ("));
+        try std.testing.expectEqualStrings(listen_forbidden_gap, r.notEnforced()[0]);
     }
-    // With allowLoopbackListen the IPv6 case is added where Landlock has no TCP rules.
+    // allowLoopbackListen with Landlock TCP rules: the loopback listener is allowed, nothing to report.
     var listening = proxyPolicy(true);
     listening.network.proxy.allow_loopback_listen = true;
-    try std.testing.expect(std.mem.startsWith(u8, decide(h, listening, .auto).notEnforced()[0], listen_line ++ " ("));
+    try std.testing.expectEqual(@as(usize, 0), decide(h, listening, .auto).notEnforced().len);
+    // allowLoopbackListen without Landlock TCP rules: an IPv6 listener on every interface.
     h.landlock_abi = 3;
     const v6 = decide(h, listening, .auto);
     try std.testing.expectEqual(@as(usize, 1), v6.notEnforced().len);
-    try std.testing.expect(std.mem.startsWith(u8, v6.notEnforced()[0], listen_line ++ ", and during bind and listen an IPv6 socket"));
+    try std.testing.expectEqualStrings(listen_every_interface_gap, v6.notEnforced()[0]);
     // Not reported for the network namespace, an open network, or where pidfd_getfd works.
     try std.testing.expectEqual(@as(usize, 1), decide(h, proxyPolicy(true), .network_namespace).notEnforced().len);
     try std.testing.expectEqual(@as(usize, 0), decide(h, .{}, .auto).notEnforced().len);
     h.pidfd_getfd = true;
     try std.testing.expectEqual(@as(usize, 0), decide(h, listening, .auto).notEnforced().len);
+    try std.testing.expectEqual(@as(usize, 0), decide(h, proxyPolicy(true), .auto).notEnforced().len);
 }
 
 test "Landlock without a uid switch reports hidden paths inside a grant" {
