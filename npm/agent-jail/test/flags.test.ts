@@ -178,7 +178,8 @@ describe.skipIf(!linux)("network flags", () => {
     const listed = join(work, "flag-listed.sock");
     let accepted = 0;
     const otherServer = createServer((s) => (accepted++, s.end()));
-    const listedServer = createServer((s) => s.end("hi"));
+    // The client may leave before the greeting is written.
+    const listedServer = createServer((s) => s.on("error", () => {}).end("hi"));
     await new Promise<void>((r) => otherServer.listen(other, () => r()));
     await new Promise<void>((r) => listedServer.listen(listed, () => r()));
     chmodSync(other, 0o777);
