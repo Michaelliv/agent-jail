@@ -22,6 +22,7 @@
 //!     2  ENOENT / ESRCH
 //!    30  EROFS
 //!     1  EPERM
+//!    22  EINVAL
 //!    17  EEXIST
 //!   125  any other errno (with errno printed to stderr)
 //!   126  usage error
@@ -51,6 +52,7 @@ fn errnoExit() u8 {
         .SRCH => 2,
         .ROFS => 30,
         .PERM => 1,
+        .INVAL => 22,
         .EXIST => 17,
         else => |e| blk: {
             var buf: [64]u8 = undefined;

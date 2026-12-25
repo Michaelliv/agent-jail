@@ -12,10 +12,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 0
 fi
 
-require_tools sh cat echo true id
+require_tools sh cat echo true id nc
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP" 2>/dev/null' EXIT
+# A folder outside the temp folders, which stay writable under the write limit.
+OUTSIDE=$(mktemp -d "$HOME/.agent-jail-darwin.XXXXXX")
+trap 'rm -rf "$TMP" "$OUTSIDE" 2>/dev/null; stop_listeners' EXIT
 
 # ── Real isolation: --hide is kernel-enforced ──────────────────────
 
@@ -71,6 +73,81 @@ test_ro_works_without_best_effort() {
   [[ $? -eq 0 ]] && ok "exited 0" || fail "wrong exit"
 }
 
+# ── Write limit: writes only under --rw, the temp folders and devices ─
+
+test_ro_blocks_write() {
+  echo "test: --ro blocks writes, inside the temp folder too"
+  mkdir -p "$TMP/ro"
+  echo "before" > "$TMP/ro/data"
+  "$BIN" --ro "$TMP/ro" -- "$SH" -c "echo pwned > $TMP/ro/data" 2>/dev/null || true
+  current=$(cat "$TMP/ro/data")
+  [[ "$current" == "before" ]] && ok "write blocked" || fail "got: $current"
+}
+
+test_ungranted_write_blocked() {
+  echo "test: a write outside --rw and the temp folders fails"
+  mkdir -p "$TMP/wsp"
+  echo "before" > "$OUTSIDE/data"
+  "$BIN" --rw "$TMP/wsp" -- "$SH" -c "echo pwned > $OUTSIDE/data; echo new > $OUTSIDE/new" 2>/dev/null || true
+  current=$(cat "$OUTSIDE/data")
+  if [[ "$current" == "before" && ! -e "$OUTSIDE/new" ]]; then
+    ok "writes blocked"
+  else
+    fail "data=$current new=$(cat "$OUTSIDE/new" 2>&1)"
+  fi
+}
+
+test_rw_and_tmpdir_writable() {
+  echo "test: --rw, \$TMPDIR and /dev/null stay writable"
+  rm -rf "$TMP/wsp" && mkdir -p "$TMP/wsp"
+  tmpfile="${TMPDIR%/}/agent-jail-darwin-$$"
+  out=$("$BIN" --rw "$TMP/wsp" -- "$SH" -c "echo a > $TMP/wsp/f && echo b > $tmpfile && echo c > /dev/null && cat $TMP/wsp/f $tmpfile" 2>&1)
+  rm -f "$tmpfile"
+  [[ "$out" == $'a\nb' ]] && ok "wrote all three" || fail "got '$out'"
+}
+
+# ── Network limits, with no path verb: they select the kext on their own ─
+
+PORT=$((20000 + $$ % 20000))
+OTHER_PORT=$((PORT + 1))
+LISTENERS=()
+
+stop_listeners() {
+  [[ ${#LISTENERS[@]} -gt 0 ]] && kill "${LISTENERS[@]}" 2>/dev/null
+  LISTENERS=()
+}
+
+# Exit status of connecting to 127.0.0.1:$1 under the remaining flags.
+connect_under() {
+  local port=$1; shift
+  "$BIN" "$@" -- /usr/bin/nc -z -w 2 127.0.0.1 "$port" >/dev/null 2>&1
+}
+
+test_network_limits() {
+  local port
+  for port in "$PORT" "$OTHER_PORT"; do
+    /usr/bin/nc -lk 127.0.0.1 "$port" >/dev/null 2>&1 &
+    LISTENERS+=($!)
+  done
+  sleep 0.5
+
+  echo "test: --network open reaches the listener (control)"
+  connect_under "$PORT" --network open && ok "connected" || fail "the control connection failed"
+
+  echo "test: --network none alone blocks every connection"
+  connect_under "$PORT" --network none && fail "connected" || ok "blocked"
+
+  echo "test: --network proxy alone reaches the proxy and nothing else"
+  local flags=(--network proxy --proxy "127.0.0.1:$PORT" --dns refuse)
+  if connect_under "$PORT" "${flags[@]}" && ! connect_under "$OTHER_PORT" "${flags[@]}"; then
+    ok "proxy reached, other port blocked"
+  else
+    fail "the proxy was not reached, or another port was"
+  fi
+
+  stop_listeners
+}
+
 # ── Symlink resolution ─────────────────────────────────────────────
 
 test_realpath_resolves_tmp() {
@@ -110,26 +187,21 @@ test_stdout_passthrough() {
   [[ "$out" == "hello sandbox" ]] && ok "got '$out'" || fail "got '$out'"
 }
 
-# ── Known limitation: no PID-namespace equivalent on macOS ─────────
+# ── Processes the command leaves behind ────────────────────────────
 #
-# XNU has no analogue of Linux PID namespaces, so background processes
-# the sandboxed child forks can outlive the agent-jail invocation. We
-# pin this as a known boundary of the macOS backend so a reviewer reads
-# the behavior intentionally instead of mistaking it for a bug.
+# XNU has no PID namespace; agent-jail kills the command's process group
+# when the command exits, so a background child of the command ends with
+# it (processes that leave the group with setsid/setpgid are not covered).
 
-test_known_limit_background_process_outlives_parent() {
-  echo "test: [known macOS limit] backgrounded child survives agent-jail exit"
-  marker="ajdarwin-limit-$$-$RANDOM"
-  "$BIN" --rw "$TMP" -- \
-    "$SH" -c "exec -a $marker /bin/sleep 30 &" >/dev/null 2>&1
+test_background_process_ends_with_command() {
+  echo "test: a backgrounded child ends when the command exits"
+  pid=$("$BIN" --rw "$TMP" -- "$SH" -c 'sleep 30 >/dev/null 2>&1 & echo $!' 2>/dev/null)
   sleep 0.5
-  if pgrep -f "$marker" >/dev/null 2>&1; then
-    # Expected: child survived. Clean up and pass.
-    pkill -f "$marker" 2>/dev/null
-    ok "confirmed: macOS has no PID-namespace, background children outlive agent-jail"
+  if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+    ok "background child $pid ended with the command"
   else
-    # Unexpected: either XNU changed or we acquired PID-ns somehow.
-    fail "unexpected: background child did NOT outlive agent-jail"
+    [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null
+    fail "background child '$pid' outlived agent-jail"
   fi
 }
 
@@ -140,10 +212,14 @@ test_hide_blocks_write
 test_rw_allows_write
 test_rw_and_hide_compose
 test_ro_works_without_best_effort
+test_ro_blocks_write
+test_ungranted_write_blocked
+test_rw_and_tmpdir_writable
+test_network_limits
 test_realpath_resolves_tmp
 test_exit_code_propagates
 test_signal_propagates
 test_stdout_passthrough
-test_known_limit_background_process_outlives_parent
+test_background_process_ends_with_command
 
 summary_and_exit

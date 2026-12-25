@@ -201,6 +201,10 @@ test_uid_drop_actually_isolates() {
   uid=$(pick_unpriv_uid)
   out=$("$BIN" --uid "$uid" -- "$ID_BIN" -u)
   [[ "$out" == "$uid" ]] && ok "child id -u == $uid" || fail "got '$out'"
+  # The policy form sets up its layers as that uid too, which a host may
+  # refuse while it allows them to root (Ubuntu's AppArmor default).
+  out=$("$BIN" --require best-effort --system-ro --uid "$uid" -- "$ID_BIN" -u 2>/dev/null)
+  [[ "$out" == "$uid" ]] && ok "policy form: child id -u == $uid" || fail "policy form: got '$out'"
 }
 
 test_uid_drop_keeps_shared_paths() {

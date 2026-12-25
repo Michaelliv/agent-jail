@@ -10,8 +10,11 @@
 
 const std = @import("std");
 
+const builtin = @import("builtin");
 const Args = @import("args.zig");
 const sandbox = @import("sandbox.zig");
+const policy = @import("policy.zig");
+const probe = @import("probe.zig");
 
 pub fn main(init: std.process.Init) !u8 {
     var stderr_buf: [1024]u8 = undefined;
@@ -34,7 +37,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         },
         error.VersionRequested => {
-            try stdout.writeAll("agent-jail 0.5.1\n");
+            try stdout.writeAll("agent-jail " ++ probe.version ++ "\n");
             try stdout.flush();
             return 0;
         },
@@ -45,11 +48,62 @@ pub fn main(init: std.process.Init) !u8 {
         },
     };
 
+    var pol: ?policy.Policy = null;
+    if (parsed.policy_fd) |fd| {
+        if (parsed.hasPolicyFlags()) {
+            try stderr.writeAll("agent-jail: --policy-fd replaces the path, identity, socket, network and require flags and --best-effort; pass one or the other\n");
+            try stderr.flush();
+            return 2;
+        }
+        const bytes = readAll(arena, fd) catch {
+            try stderr.writeAll("agent-jail: cannot read the policy descriptor\n");
+            try stderr.flush();
+            return 2;
+        };
+        var diag: policy.Diagnostic = .{};
+        pol = policy.parse(arena, bytes, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.InvalidPolicy => {
+                if (diag.field.len > 0) {
+                    try stderr.print("agent-jail: invalid policy: {s}: {s}\n", .{ diag.field, diag.message });
+                } else {
+                    try stderr.print("agent-jail: invalid policy: {s}\n", .{diag.message});
+                }
+                try stderr.flush();
+                return 2;
+            },
+        };
+    } else {
+        // The network and require flags make the flags a policy, run like one from --policy-fd.
+        var diag: policy.Diagnostic = .{};
+        pol = Args.policyFromFlags(parsed, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.InvalidPolicy => {
+                try stderr.print("agent-jail: {s}: {s}\n", .{ diag.field, diag.message });
+                try stderr.flush();
+                return 2;
+            },
+        };
+    }
+
+    if (parsed.probe) {
+        const host = probe.detect(true, if (pol) |p| p.identity else null);
+        const report: ?probe.Report = if (pol) |p| probe.decide(host, p, probe.forcedMechanism()) else null;
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        try probe.writeJson(&aw.writer, host, report);
+        try stdout.writeAll(aw.written());
+        try stdout.writeAll("\n");
+        try stdout.flush();
+        return 0;
+    }
+
     if (parsed.command.len == 0) {
         try stderr.writeAll("agent-jail: missing command after --\n");
         try stderr.flush();
         return 2;
     }
+
+    if (pol) |p| return runPolicy(init.gpa, arena, parsed, p, stderr);
 
     // --ro is enforced by Landlock (Linux) or the macOS Sandbox kext.
     // Without one of those, the kernel can't honor the read-only contract;
@@ -92,22 +146,79 @@ pub fn main(init: std.process.Init) !u8 {
         if (!parsed.best_effort) return 1;
     }
 
+    return launch(init.gpa, parsed, plan, .{}, stderr);
+}
+
+/// Set the paths' permissions, then run the command under `plan` and `report`.
+fn launch(gpa: std.mem.Allocator, parsed: Args.Parsed, plan: sandbox.Plan, report: probe.Report, stderr: *std.Io.Writer) !u8 {
     const ids: sandbox.Ids = .{
         .uid = parsed.uid orelse 0,
         .gid = parsed.gid orelse parsed.uid orelse 0,
     };
-
     sandbox.applyPermissions(parsed, ids) catch |err| {
         try stderr.print("agent-jail: applyPermissions failed: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return 1;
     };
-
-    return sandbox.spawnAndWait(init.gpa, parsed, ids, plan) catch |err| {
+    return sandbox.spawnAndWait(gpa, parsed, ids, plan, report) catch |err| {
         try stderr.print("agent-jail: spawn failed: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return 1;
     };
+}
+
+/// Spawn under a policy from `--policy-fd` or the flags: the probe decides the
+/// mechanisms, and a limit no mechanism enforces stops the spawn under
+/// `require: "all"` or prints one warning line under "best-effort".
+fn runPolicy(gpa: std.mem.Allocator, arena: std.mem.Allocator, flags: Args.Parsed, p: policy.Policy, stderr: *std.Io.Writer) !u8 {
+    const host = probe.detect(p.network.limited(), p.identity);
+    const report = probe.decide(host, p, probe.forcedMechanism());
+    for (report.notEnforced()) |line| {
+        if (p.require == .all) {
+            try stderr.print("agent-jail: not enforced: {s}\n", .{line});
+        } else {
+            try stderr.print("agent-jail: warning: not enforced: {s}\n", .{line});
+        }
+    }
+    try stderr.flush();
+    if (report.notEnforced().len > 0 and p.require == .all) return 1;
+
+    var parsed = flags;
+    parsed.rw = p.read_write;
+    parsed.ro = p.read_only;
+    parsed.list = p.list_only;
+    parsed.hide = p.hidden;
+    parsed.best_effort = p.require == .best_effort;
+    parsed.network = p.network;
+    parsed.unix_sockets = if (builtin.os.tag == .macos) try sandbox.reachableSockets(arena, p.network) else &.{};
+    parsed.uid = null;
+    parsed.gid = null;
+    if (p.identity) |id| {
+        if (host.root) {
+            parsed.uid = id.uid;
+            parsed.gid = id.gid;
+        }
+    }
+
+    return launch(gpa, parsed, sandbox.pickPlanWith(parsed, host.pid_namespace), report, stderr);
+}
+
+/// Read descriptor `fd` to EOF (at most 1 MiB), then close it.
+fn readAll(arena: std.mem.Allocator, fd: i32) ![]u8 {
+    defer _ = std.c.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) break;
+        try out.appendSlice(arena, buf[0..@intCast(n)]);
+        if (out.items.len > 1 << 20) return error.TooLarge;
+    }
+    return out.items;
 }
 
 fn printUsage(w: *std.Io.Writer) !void {
@@ -121,7 +232,8 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  --rw PATH              Sandbox may read+write under PATH. Created if
         \\                         missing, chmod'd to 0700, chown'd to --uid.
         \\  --ro PATH              Sandbox may read+execute under PATH.
-        \\                         Enforced by Landlock only.
+        \\                         Enforced by Landlock or the macOS Sandbox
+        \\                         kext.
         \\  --list PATH            Sandbox may open PATH as a directory handle
         \\                         and list entries, but cannot read any file
         \\                         under it. Typically `--list /` so runtimes
@@ -142,6 +254,29 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\                         Enforced on macOS. Other hosts refuse unless
         \\                         --best-effort (warns, no socket isolation).
         \\                         Does not restrict TCP/UDP or socket creation.
+        \\                         With --network proxy: see Network.
+        \\
+        \\Network and require level (the policy's network fields and require;
+        \\any of these runs the flags as that policy, as with --policy-fd: the
+        \\probe picks the mechanisms, and paths must be absolute):
+        \\  --network MODE         open (default), none or proxy.
+        \\  --proxy ADDR           With proxy, required: the only destination,
+        \\                         a listener the caller owns: 127.0.0.1:PORT,
+        \\                         [::1]:PORT or an absolute Unix socket path.
+        \\  --dns MODE             With proxy, required: synthetic (names get
+        \\                         198.18.0.0/15 addresses, carried to the proxy
+        \\                         in the PROXY header; Linux) or refuse.
+        \\  --redirect             With proxy: TCP to other destinations
+        \\                         arrives at the proxy with a PROXY v2 header
+        \\                         (Linux); without it, it is refused.
+        \\  --unix-socket PATH     With proxy: a further Unix socket the
+        \\                         sandbox may connect to. Repeatable.
+        \\  --allow-loopback-listen
+        \\                         With proxy: the sandbox may listen on
+        \\                         loopback.
+        \\  --require LEVEL        all (default): a limit no mechanism enforces
+        \\                         stops the spawn; best-effort: one warning line
+        \\                         per such limit. --best-effort is best-effort.
         \\
         \\Identity:
         \\  --uid N                Drop to this uid before exec (needs root).
@@ -152,6 +287,18 @@ fn printUsage(w: *std.Io.Writer) !void {
         \\  --best-effort          Don't fail when a requested protection can't
         \\                         be delivered by the host. Warn once on stderr
         \\                         and continue with whatever backend(s) apply.
+        \\
+        \\Policy (in place of the path, identity, socket, network and require
+        \\flags):
+        \\  --policy-fd N          Read the policy JSON from descriptor N: files,
+        \\                         network (open | none | proxy), identity,
+        \\                         require. See npm/agent-jail/src/index.ts.
+        \\  --refused-fd N         Write one JSON line per refused connection to
+        \\                         descriptor N, with --policy-fd or the network
+        \\                         flags (seccomp handler only).
+        \\  --probe                Print the host's mechanisms as JSON (with
+        \\                         --policy-fd or the network and require flags:
+        \\                         also the mechanism per limit).
         \\
         \\Info:
         \\  -h, --help             Show this help.

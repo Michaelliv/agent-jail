@@ -17,7 +17,8 @@
 //!   carves out exactly the one access bit those runtimes need.
 //! - `--hide` is a no-op here; default-deny already covers any path not
 //!   listed in `--rw`/`--ro`/`--list`. Callers who want a path hidden
-//!   must simply not grant it.
+//!   must simply not grant it: the launcher drops the grants of paths that
+//!   are also hidden (policy.withoutHidden).
 //!
 //! The handled-access mask is trimmed to the kernel's supported ABI, so
 //! older kernels get reduced protection instead of an error.
@@ -86,6 +87,20 @@ const FILE_ACCESS: u64 =
 pub const CREATE_RULESET_VERSION: u32 = 1 << 0;
 
 pub const RULE_PATH_BENEATH: c_int = 1;
+pub const RULE_NET_PORT: c_int = 2;
+
+/// Network access rights (ABI 4+).
+pub const ACCESS_NET = struct {
+    pub const BIND_TCP: u64 = 1 << 0;
+    pub const CONNECT_TCP: u64 = 1 << 1;
+};
+
+/// Scopes (ABI 6+): the sandbox cannot connect to abstract Unix sockets or
+/// signal processes outside its own Landlock domain.
+pub const SCOPE = struct {
+    pub const ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    pub const SIGNAL: u64 = 1 << 1;
+};
 
 // ── UAPI structs ────────────────────────────────────────────────────
 
@@ -98,6 +113,11 @@ pub const RulesetAttr = extern struct {
 pub const PathBeneathAttr = extern struct {
     allowed_access: u64,
     parent_fd: i32,
+};
+
+pub const NetPortAttr = extern struct {
+    allowed_access: u64,
+    port: u64,
 };
 
 // ── prctl / flags ────────────────────────────────────────────────────
@@ -182,6 +202,15 @@ pub const Policy = struct {
     /// Paths the sandboxed process may open as a directory handle and
     /// list entries on, but not read files under. Typically `["/"]`.
     list: []const []const u8 = &.{},
+    /// When set (ABI 4+): TCP bind is denied and TCP connect is allowed only
+    /// to these ports. Ignored on older ABIs.
+    connect_ports: ?[]const u16 = null,
+    /// SCOPE bits to apply (ABI 6+; ignored on older ABIs).
+    scoped: u64 = 0,
+
+    pub fn hasFileRules(self: Policy) bool {
+        return self.rw.len > 0 or self.ro.len > 0 or self.list.len > 0;
+    }
 };
 
 /// Apply a Landlock policy to the current thread and its descendants.
@@ -204,7 +233,13 @@ pub fn apply(policy: Policy) Error!void {
     if (abi < 3) handled &= ~ACCESS_FS.TRUNCATE;
     if (abi < 5) handled &= ~ACCESS_FS.IOCTL_DEV;
 
-    const ruleset = RulesetAttr{ .handled_access_fs = handled };
+    // Without file rules the file system stays unhandled (allowed).
+    if (!policy.hasFileRules()) handled = 0;
+    const net_handled: u64 = if (policy.connect_ports != null and abi >= 4) ACCESS_NET.BIND_TCP | ACCESS_NET.CONNECT_TCP else 0;
+    const scoped: u64 = if (abi >= 6) policy.scoped else 0;
+    if (handled == 0 and net_handled == 0 and scoped == 0) return;
+
+    const ruleset = RulesetAttr{ .handled_access_fs = handled, .handled_access_net = net_handled, .scoped = scoped };
     const ruleset_fd_rc = sysLandlockCreateRuleset(&ruleset, @sizeOf(RulesetAttr), 0);
     if (ruleset_fd_rc < 0) return switch (errnoFromRc(ruleset_fd_rc)) {
         .NOSYS => error.NotSupported,
@@ -217,6 +252,13 @@ pub fn apply(policy: Policy) Error!void {
     for (policy.rw) |p| try addPathRule(ruleset_fd, p, RW_ACCESS & handled);
     for (policy.ro) |p| try addPathRule(ruleset_fd, p, RO_ACCESS & handled);
     for (policy.list) |p| try addPathRule(ruleset_fd, p, LIST_ACCESS & handled);
+    if (net_handled != 0) {
+        for (policy.connect_ports.?) |port| {
+            const rule = NetPortAttr{ .allowed_access = ACCESS_NET.CONNECT_TCP, .port = port };
+            const rc = sysLandlockAddRule(ruleset_fd, RULE_NET_PORT, &rule, 0);
+            if (rc < 0) return error.Unexpected;
+        }
+    }
 
     if (prctl(PR_SET_NO_NEW_PRIVS, @as(c_int, 1), @as(c_int, 0), @as(c_int, 0), @as(c_int, 0)) != 0) {
         return error.PermissionDenied;

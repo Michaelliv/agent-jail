@@ -9,3 +9,6 @@ npm/agent-jail-*/bin/agent-jail
 # npm artifacts
 node_modules/
 *.tgz
+
+# Built ESM of the TypeScript API (bun run build)
+npm/agent-jail/dist/

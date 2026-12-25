@@ -29,10 +29,10 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME#v}"
           zon_ver=$(grep -oE '\.version = "[0-9]+\.[0-9]+\.[0-9]+[^"]*"' build.zig.zon | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^"]*')
-          src_ver=$(grep -oE 'agent-jail [0-9]+\.[0-9]+\.[0-9]+[^ \\]*' src/main.zig | awk '{print $2}')
+          src_ver=$(sed -nE 's/^pub const version = "([^"]+)";$/\1/p' src/probe.zig)
           echo "tag=$tag zon=$zon_ver src=$src_ver"
           test "$tag" = "$zon_ver" || { echo "build.zig.zon version ($zon_ver) != tag ($tag)"; exit 1; }
-          test "$tag" = "$src_ver" || { echo "src/main.zig version ($src_ver) != tag ($tag)"; exit 1; }
+          test "$tag" = "$src_ver" || { echo "src/probe.zig version ($src_ver) != tag ($tag)"; exit 1; }
 
       - name: Build ${{ matrix.target }}
         run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSmall
@@ -122,6 +122,16 @@ jobs:
             "
           done
           grep -H '"version"' npm/*/package.json
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      # Before the first publish: a failing build must not leave platform
+      # packages of a version whose main package never appears.
+      - name: Build the TypeScript API
+        run: cd npm/agent-jail && bun run build
 
       - name: Publish platform packages
         env:

@@ -5,6 +5,8 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
+const policy = @import("policy.zig");
+
 pub const Error = error{
     HelpRequested,
     VersionRequested,
@@ -14,9 +16,10 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Paths `--system-ro` expands to. Non-existent entries are skipped at
-/// apply-time, so the same list works on Linux, macOS, Alpine, etc.
-pub const SYSTEM_RO_PATHS = [_][]const u8{
+/// Paths `--system-ro` expands to. It adds only the entries that exist on
+/// this host, so the same list works on Linux, macOS (no /lib), Alpine
+/// (no /lib64), etc., without --best-effort.
+pub const SYSTEM_RO_PATHS = [_][:0]const u8{
     "/usr",
     "/lib",
     "/lib64",
@@ -44,7 +47,46 @@ pub const Parsed = struct {
     unix_sockets: []const []const u8 = &.{},
     cwd: ?[]const u8 = null,
     best_effort: bool = false,
+    /// `--policy-fd N`: read the policy JSON from descriptor N (until EOF).
+    policy_fd: ?i32 = null,
+    /// `--refused-fd N`: write one JSON line per refused connection to N.
+    refused_fd: ?i32 = null,
+    /// `--probe`: print the host's mechanisms as JSON and exit.
+    probe: bool = false,
+    /// The network and require flags, as given; `policyFromFlags` checks them.
+    policy_flags: PolicyFlags = .{},
+    /// From the policy (`--policy-fd` or `policyFromFlags`); open in the plain flag form.
+    network: policy.Network = .open,
     command: []const []const u8 = &.{},
+
+    /// Any of the flags that a policy replaces.
+    pub fn hasPolicyFlags(self: Parsed) bool {
+        return self.uid != null or self.gid != null or self.hide.len > 0 or self.rw.len > 0 or
+            self.ro.len > 0 or self.list.len > 0 or self.unix_sockets.len > 0 or self.best_effort or
+            self.policy_flags.any();
+    }
+};
+
+/// The flags that map one to one onto the policy's network fields and its
+/// `require`. Any of them turns the flags into a policy (`policyFromFlags`).
+pub const PolicyFlags = struct {
+    /// `--network open|none|proxy`: `network.mode`.
+    network: ?[]const u8 = null,
+    /// `--proxy 127.0.0.1:PORT|[::1]:PORT|PATH`: `network.proxy`.
+    proxy: ?[]const u8 = null,
+    /// `--redirect`: `network.redirect`.
+    redirect: bool = false,
+    /// `--dns synthetic|refuse`: `network.dns`.
+    dns: ?[]const u8 = null,
+    /// `--allow-loopback-listen`: `network.allowLoopbackListen`.
+    allow_loopback_listen: bool = false,
+    /// `--require all|best-effort`: `require`.
+    require: ?[]const u8 = null,
+
+    pub fn any(self: PolicyFlags) bool {
+        return self.network != null or self.proxy != null or self.redirect or self.dns != null or
+            self.allow_loopback_listen or self.require != null;
+    }
 };
 
 pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
@@ -58,6 +100,10 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
     var gid: ?u32 = null;
     var cwd: ?[]const u8 = null;
     var best_effort = false;
+    var policy_fd: ?i32 = null;
+    var refused_fd: ?i32 = null;
+    var probe = false;
+    var policy_flags: PolicyFlags = .{};
     var command: []const []const u8 = &.{};
 
     var i: usize = 1;
@@ -91,11 +137,29 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
         } else if (mem.eql(u8, arg, "--unix-socket")) {
             try unix_sockets.append(arena, try takeValue(argv, &i));
         } else if (mem.eql(u8, arg, "--system-ro")) {
-            for (SYSTEM_RO_PATHS) |p| try ro.append(arena, p);
+            try appendExisting(arena, &ro, &SYSTEM_RO_PATHS);
         } else if (mem.eql(u8, arg, "--cwd")) {
             cwd = try takeValue(argv, &i);
         } else if (mem.eql(u8, arg, "--best-effort")) {
             best_effort = true;
+        } else if (mem.eql(u8, arg, "--policy-fd")) {
+            policy_fd = try parseFd(try takeValue(argv, &i));
+        } else if (mem.eql(u8, arg, "--refused-fd")) {
+            refused_fd = try parseFd(try takeValue(argv, &i));
+        } else if (mem.eql(u8, arg, "--probe")) {
+            probe = true;
+        } else if (mem.eql(u8, arg, "--network")) {
+            policy_flags.network = try takeValue(argv, &i);
+        } else if (mem.eql(u8, arg, "--proxy")) {
+            policy_flags.proxy = try takeValue(argv, &i);
+        } else if (mem.eql(u8, arg, "--redirect")) {
+            policy_flags.redirect = true;
+        } else if (mem.eql(u8, arg, "--dns")) {
+            policy_flags.dns = try takeValue(argv, &i);
+        } else if (mem.eql(u8, arg, "--allow-loopback-listen")) {
+            policy_flags.allow_loopback_listen = true;
+        } else if (mem.eql(u8, arg, "--require")) {
+            policy_flags.require = try takeValue(argv, &i);
         } else {
             return error.UnknownFlag;
         }
@@ -111,8 +175,123 @@ pub fn parse(arena: Allocator, argv: []const [:0]const u8) Error!Parsed {
         .unix_sockets = unix_sockets.items,
         .cwd = cwd,
         .best_effort = best_effort,
+        .policy_fd = policy_fd,
+        .refused_fd = refused_fd,
+        .probe = probe,
+        .policy_flags = policy_flags,
         .command = command,
     };
+}
+
+/// The policy the flags describe when any network or require flag is given;
+/// null for the plain flag form. The policy's rules apply: paths are
+/// absolute, an identity has a uid, `--proxy`, `--dns`, `--redirect`,
+/// `--allow-loopback-listen` and `--unix-socket` belong to
+/// `--network proxy`, which needs `--proxy` and `--dns`. The path
+/// flags become `files`, `--uid`/`--gid` the identity, and `--best-effort`
+/// is `--require best-effort`. On failure `diag.field` names the flag.
+pub fn policyFromFlags(parsed: Parsed, diag: *policy.Diagnostic) policy.Error!?policy.Policy {
+    const f = parsed.policy_flags;
+    if (!f.any()) return null;
+
+    var out: policy.Policy = .{
+        .read_only = try absolutePaths(parsed.ro, "--ro", diag),
+        .read_write = try absolutePaths(parsed.rw, "--rw", diag),
+        .list_only = try absolutePaths(parsed.list, "--list", diag),
+        .hidden = try absolutePaths(parsed.hide, "--hide", diag),
+    };
+
+    if (parsed.uid) |uid| {
+        out.identity = .{ .uid = uid, .gid = parsed.gid orelse uid };
+    } else if (parsed.gid != null) {
+        return flagError(diag, "--gid", "needs --uid with the network or require flags");
+    }
+
+    if (f.require) |r| {
+        if (mem.eql(u8, r, "all")) {
+            if (parsed.best_effort) return flagError(diag, "--best-effort", "contradicts --require all");
+            out.require = .all;
+        } else if (mem.eql(u8, r, "best-effort")) {
+            out.require = .best_effort;
+        } else return flagError(diag, "--require", "must be all or best-effort");
+    } else {
+        out.require = if (parsed.best_effort) .best_effort else .all;
+    }
+
+    const mode = f.network orelse "open";
+    if (mem.eql(u8, mode, "proxy")) {
+        const proxy = f.proxy orelse return flagError(diag, "--network proxy", "needs --proxy");
+        const dns_flag = f.dns orelse return flagError(diag, "--network proxy", "needs --dns synthetic or --dns refuse");
+        const dns: policy.Dns = if (mem.eql(u8, dns_flag, "synthetic"))
+            .synthetic
+        else if (mem.eql(u8, dns_flag, "refuse"))
+            .refuse
+        else
+            return flagError(diag, "--dns", "must be synthetic or refuse");
+        out.network = .{ .proxy = .{
+            .proxy = try proxyFromFlag(proxy, diag),
+            .unix_sockets = try absolutePaths(parsed.unix_sockets, "--unix-socket", diag),
+            .redirect = f.redirect,
+            .dns = dns,
+            .allow_loopback_listen = f.allow_loopback_listen,
+        } };
+        return out;
+    }
+
+    if (mem.eql(u8, mode, "open")) {
+        out.network = .open;
+    } else if (mem.eql(u8, mode, "none")) {
+        out.network = .none;
+    } else return flagError(diag, "--network", "must be open, none or proxy");
+    if (f.proxy != null) return flagError(diag, "--proxy", "needs --network proxy");
+    if (f.dns != null) return flagError(diag, "--dns", "needs --network proxy");
+    if (f.redirect) return flagError(diag, "--redirect", "needs --network proxy");
+    if (f.allow_loopback_listen) return flagError(diag, "--allow-loopback-listen", "needs --network proxy");
+    if (parsed.unix_sockets.len > 0) return flagError(diag, "--unix-socket", "needs --network proxy when the network or require flags are given");
+    return out;
+}
+
+/// `--proxy`: an absolute path is a Unix socket, anything else
+/// HOST:PORT with HOST 127.0.0.1 or [::1].
+fn proxyFromFlag(v: []const u8, diag: *policy.Diagnostic) policy.Error!policy.ProxyAddress {
+    const usage = "must be 127.0.0.1:PORT, [::1]:PORT or an absolute Unix socket path";
+    if (v.len > 0 and v[0] == '/') {
+        if (v.len > policy.max_unix_path_len) return flagError(diag, "--proxy", "is longer than a Unix socket path may be");
+        return .{ .unix = v };
+    }
+    const colon = mem.lastIndexOfScalar(u8, v, ':') orelse return flagError(diag, "--proxy", usage);
+    var host = v[0..colon];
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        host = host[1 .. host.len - 1];
+    } else if (mem.indexOfScalar(u8, host, ':') != null) {
+        return flagError(diag, "--proxy", usage);
+    }
+    if (!policy.isProxyHost(host)) return flagError(diag, "--proxy", usage);
+    const port = std.fmt.parseInt(u16, v[colon + 1 ..], 10) catch 0;
+    if (port == 0) return flagError(diag, "--proxy", "port must be 1-65535");
+    return .{ .tcp = .{ .host = host, .port = port } };
+}
+
+fn absolutePaths(paths: []const []const u8, flag: []const u8, diag: *policy.Diagnostic) policy.Error![]const []const u8 {
+    for (paths) |p| {
+        if (p.len == 0 or p[0] != '/') return flagError(diag, flag, "every path must be absolute with the network or require flags");
+    }
+    return paths;
+}
+
+fn flagError(diag: *policy.Diagnostic, flag: []const u8, message: []const u8) policy.Error {
+    diag.field = flag;
+    diag.message = message;
+    return error.InvalidPolicy;
+}
+
+/// Append each of `paths` that exists on this host.
+fn appendExisting(arena: Allocator, list: *std.ArrayList([]const u8), paths: []const [:0]const u8) Error!void {
+    for (paths) |p| if (std.c.access(p.ptr, 0) == 0) try list.append(arena, p);
+}
+
+fn parseFd(v: []const u8) Error!i32 {
+    return std.fmt.parseInt(i32, v, 10) catch return error.InvalidNumber;
 }
 
 fn takeValue(argv: []const [:0]const u8, i: *usize) Error![]const u8 {
@@ -165,7 +344,7 @@ test "parse rw/ro/hide" {
     try std.testing.expectEqualStrings("/data/work", parsed.rw[0]);
 }
 
-test "--system-ro expands to multiple paths" {
+test "--system-ro expands to the system paths that exist here" {
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -173,8 +352,21 @@ test "--system-ro expands to multiple paths" {
 
     const argv = [_][:0]const u8{ "agent-jail", "--system-ro", "--", "/bin/true" };
     const parsed = try parse(arena, &argv);
-    try std.testing.expectEqual(SYSTEM_RO_PATHS.len, parsed.ro.len);
+    var existing: usize = 0;
+    for (SYSTEM_RO_PATHS) |p| existing += @intFromBool(std.c.access(p.ptr, 0) == 0);
+    try std.testing.expectEqual(existing, parsed.ro.len);
     try std.testing.expectEqualStrings("/usr", parsed.ro[0]);
+    for (parsed.ro) |p| try std.testing.expect(std.c.access((try arena.dupeZ(u8, p)).ptr, 0) == 0);
+}
+
+test "missing system paths are left out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: std.ArrayList([]const u8) = .empty;
+    try appendExisting(arena, &list, &.{ "/definitely/missing/agent-jail", "/", "/definitely/missing/too" });
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    try std.testing.expectEqualStrings("/", list.items[0]);
 }
 
 test "--best-effort parses to bool" {
@@ -205,10 +397,149 @@ test "every value-taking flag rejects a missing value or command delimiter" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for ([_][:0]const u8{ "--uid", "--gid", "--hide", "--rw", "--ro", "--list", "--unix-socket", "--cwd" }) |flag| {
+    for ([_][:0]const u8{ "--uid", "--gid", "--hide", "--rw", "--ro", "--list", "--unix-socket", "--cwd", "--policy-fd", "--refused-fd", "--network", "--proxy", "--dns", "--require" }) |flag| {
         const missing = [_][:0]const u8{ "agent-jail", flag };
         const delimiter = [_][:0]const u8{ "agent-jail", flag, "--", "true" };
         try std.testing.expectError(error.MissingValue, parse(arena, &missing));
         try std.testing.expectError(error.MissingValue, parse(arena, &delimiter));
     }
+}
+
+test "policy and refused descriptors and --probe parse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const argv = [_][:0]const u8{ "agent-jail", "--policy-fd", "3", "--refused-fd", "4", "--", "true" };
+    const parsed = try parse(arena, &argv);
+    try std.testing.expectEqual(@as(?i32, 3), parsed.policy_fd);
+    try std.testing.expectEqual(@as(?i32, 4), parsed.refused_fd);
+    try std.testing.expect(!parsed.hasPolicyFlags());
+    const probe_argv = [_][:0]const u8{ "agent-jail", "--probe" };
+    try std.testing.expect((try parse(arena, &probe_argv)).probe);
+    const bad = [_][:0]const u8{ "agent-jail", "--policy-fd", "x", "--", "true" };
+    try std.testing.expectError(error.InvalidNumber, parse(arena, &bad));
+}
+
+fn policyForTest(arena: Allocator, argv: []const [:0]const u8, diag: *policy.Diagnostic) policy.Error!?policy.Policy {
+    const parsed = parse(arena, argv) catch unreachable;
+    return policyFromFlags(parsed, diag);
+}
+
+test "the plain flag form has no policy" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diag: policy.Diagnostic = .{};
+    const argv = [_][:0]const u8{ "agent-jail", "--best-effort", "--rw", "/work", "--unix-socket", "/tmp/a", "--", "true" };
+    try std.testing.expect(try policyForTest(arena_state.allocator(), &argv, &diag) == null);
+}
+
+test "network proxy flags map onto the policy's network fields" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diag: policy.Diagnostic = .{};
+    const argv = [_][:0]const u8{
+        "agent-jail",     "--ro",       "/usr",  "--rw",      "/work",         "--list",      "/",
+        "--hide",         "/work/.env", "--uid", "1001",      "--network",     "proxy",   "--proxy",
+        "127.0.0.1:8080", "--redirect", "--dns", "synthetic", "--unix-socket", "/run/a.sock", "--allow-loopback-listen",
+        "--refused-fd",   "4",          "--",    "true",
+    };
+    const p = (try policyForTest(arena_state.allocator(), &argv, &diag)).?;
+    try std.testing.expectEqualStrings("/usr", p.read_only[0]);
+    try std.testing.expectEqualStrings("/work", p.read_write[0]);
+    try std.testing.expectEqualStrings("/", p.list_only[0]);
+    try std.testing.expectEqualStrings("/work/.env", p.hidden[0]);
+    try std.testing.expectEqual(policy.Identity{ .uid = 1001, .gid = 1001 }, p.identity.?);
+    try std.testing.expectEqual(policy.Require.all, p.require);
+    const e = p.network.proxy;
+    try std.testing.expectEqualStrings("127.0.0.1", e.proxy.tcp.host);
+    try std.testing.expectEqual(@as(u16, 8080), e.proxy.tcp.port);
+    try std.testing.expect(e.redirect);
+    try std.testing.expectEqual(policy.Dns.synthetic, e.dns);
+    try std.testing.expectEqualStrings("/run/a.sock", e.unix_sockets[0]);
+    try std.testing.expect(e.allow_loopback_listen);
+}
+
+test "proxy flag forms: IPv6 loopback, a Unix socket, defaults off" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: policy.Diagnostic = .{};
+    const v6 = [_][:0]const u8{ "agent-jail", "--network", "proxy", "--proxy", "[::1]:65535", "--dns", "refuse", "--", "true" };
+    const e6 = (try policyForTest(arena, &v6, &diag)).?.network.proxy;
+    try std.testing.expect(e6.proxy.tcp.isIpv6());
+    try std.testing.expectEqual(@as(u16, 65535), e6.proxy.tcp.port);
+    try std.testing.expect(!e6.redirect);
+    try std.testing.expect(!e6.allow_loopback_listen);
+    try std.testing.expectEqual(policy.Dns.refuse, e6.dns);
+    try std.testing.expectEqual(@as(usize, 0), e6.unix_sockets.len);
+    const unix = [_][:0]const u8{ "agent-jail", "--network", "proxy", "--proxy", "/run/ep.sock", "--dns", "refuse", "--", "true" };
+    try std.testing.expectEqualStrings("/run/ep.sock", (try policyForTest(arena, &unix, &diag)).?.network.proxy.proxy.unix);
+}
+
+test "network open and none, and the require level" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: policy.Diagnostic = .{};
+    const none = [_][:0]const u8{ "agent-jail", "--network", "none", "--", "true" };
+    const pn = (try policyForTest(arena, &none, &diag)).?;
+    try std.testing.expect(pn.network == .none);
+    try std.testing.expectEqual(policy.Require.all, pn.require);
+    const req = [_][:0]const u8{ "agent-jail", "--require", "best-effort", "--rw", "/work", "--", "true" };
+    const pr = (try policyForTest(arena, &req, &diag)).?;
+    try std.testing.expect(pr.network == .open);
+    try std.testing.expectEqual(policy.Require.best_effort, pr.require);
+    const be = [_][:0]const u8{ "agent-jail", "--best-effort", "--network", "open", "--", "true" };
+    try std.testing.expectEqual(policy.Require.best_effort, (try policyForTest(arena, &be, &diag)).?.require);
+    const gid = [_][:0]const u8{ "agent-jail", "--uid", "1001", "--gid", "1002", "--network", "none", "--", "true" };
+    try std.testing.expectEqual(policy.Identity{ .uid = 1001, .gid = 1002 }, (try policyForTest(arena, &gid, &diag)).?.identity.?);
+}
+
+test "network flags are checked like the policy and name the flag" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { argv: []const [:0]const u8, field: []const u8 };
+    const cases = [_]Case{
+        .{ .argv = &.{ "agent-jail", "--network", "closed" }, .field = "--network" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--dns", "refuse" }, .field = "--network proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:1" }, .field = "--network proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:1", "--dns", "yes" }, .field = "--dns" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "10.0.0.1:80", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "::1:80", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:0", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "127.0.0.1:65536", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "localhost", "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "/" ++ "s" ** 107, "--dns", "refuse" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "proxy", "--proxy", "/a", "--dns", "refuse", "--unix-socket", "b" }, .field = "--unix-socket" },
+        .{ .argv = &.{ "agent-jail", "--proxy", "127.0.0.1:1" }, .field = "--proxy" },
+        .{ .argv = &.{ "agent-jail", "--network", "none", "--dns", "refuse" }, .field = "--dns" },
+        .{ .argv = &.{ "agent-jail", "--network", "open", "--redirect" }, .field = "--redirect" },
+        .{ .argv = &.{ "agent-jail", "--allow-loopback-listen" }, .field = "--allow-loopback-listen" },
+        .{ .argv = &.{ "agent-jail", "--network", "none", "--unix-socket", "/tmp/a" }, .field = "--unix-socket" },
+        .{ .argv = &.{ "agent-jail", "--require", "some" }, .field = "--require" },
+        .{ .argv = &.{ "agent-jail", "--require", "all", "--best-effort" }, .field = "--best-effort" },
+        .{ .argv = &.{ "agent-jail", "--network", "none", "--gid", "5" }, .field = "--gid" },
+        .{ .argv = &.{ "agent-jail", "--network", "none", "--rw", "work" }, .field = "--rw" },
+        .{ .argv = &.{ "agent-jail", "--require", "all", "--ro", "usr" }, .field = "--ro" },
+    };
+    for (cases) |case| {
+        var diag: policy.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidPolicy, policyForTest(arena, case.argv, &diag));
+        try std.testing.expectEqualStrings(case.field, diag.field);
+    }
+}
+
+test "the network and require flags conflict with --policy-fd" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const [:0]const u8{
+        &.{ "agent-jail", "--network", "none" },
+        &.{ "agent-jail", "--proxy", "127.0.0.1:1" },
+        &.{ "agent-jail", "--redirect" },
+        &.{ "agent-jail", "--dns", "refuse" },
+        &.{ "agent-jail", "--allow-loopback-listen" },
+        &.{ "agent-jail", "--require", "all" },
+    }) |argv| try std.testing.expect((try parse(arena, argv)).hasPolicyFlags());
 }
