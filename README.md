@@ -290,8 +290,10 @@ translator that does not pass on the system calls agent-jail needs (seen with
 OrbStack: no Landlock, no seccomp user notification). Neither file nor network
 limits are enforced there. By default agent-jail refuses to start when
 `--ro`, `--system-ro`, a network limit or a policy asks for them; with
-`--best-effort` it warns and runs the command **without protection**. Use the
-`linux/arm64` image, or a real Intel machine.
+`--best-effort` it warns and runs the command **without protection**. With
+only `--rw` or `--hide` it runs without protection and **without a warning**;
+add `--require all` to have it refuse. Use the `linux/arm64` image, or a real
+Intel machine.
 
 ### Network limits in a default Docker container
 
